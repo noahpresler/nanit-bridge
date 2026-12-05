@@ -210,6 +210,7 @@ class StreamerTests(unittest.TestCase):
         idle_stop_grace: float = streamer.IDLE_STOP_GRACE,
         inject_webrtc: bool = True,
         frame_grabber=None,
+        player_factory=None,
     ):
         pcs: list[FakePeerConnection] = []
         players: list[FakePlayer] = []
@@ -236,7 +237,7 @@ class StreamerTests(unittest.TestCase):
         if inject_webrtc:
             kw.update(
                 pc_factory=make_pc,
-                player_factory=make_player,
+                player_factory=player_factory or make_player,
                 relay_factory=make_relay,
                 sdp_factory=FakeSDP,
             )
@@ -382,7 +383,41 @@ class StreamerTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_stream_limit_403_answers_busy_without_failing(self):
+    def test_stream_limit_403_plays_existing_cloud_stream_without_stopping_other_client(self):
+        current_sessions = [
+            {"id": "sess-shared", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend(stream_status=nanit.STREAM_LIMIT_STATUS)
+        ms, _, pcs, players, _, _ = self._make_streamer(backend, http, idle_stop_grace=0.0)
+
+        async def run():
+            await ms.reconcile_sessions()
+            self.assertTrue(ms.has_active_streams)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(len(pcs), 1)
+            self.assertEqual(len(pcs[0].tracks), 2)
+            answers = http.calls_for("/monitors:answer")
+            self.assertEqual(len(answers), 1)
+            self.assertEqual(answers[0]["body"]["state"], "answered")
+
+            # Closing Miara's viewer tears down our local player without calling stop_stream
+            # (so the other Nanit app keeps its stream).
+            current_sessions[:] = []
+            await ms.reconcile_sessions()
+            self.assertFalse(ms.has_active_streams)
+            self.assertTrue(players[0].closed)
+            self.assertEqual(backend.stop_calls, [])
+
+        asyncio.run(run())
+
+    def test_stream_limit_403_answers_busy_when_cloud_stream_unplayable(self):
         def handler(method, path, body, headers):
             if path == "/monitors:sessions":
                 return Resp(200, {
@@ -391,20 +426,41 @@ class StreamerTests(unittest.TestCase):
                 })
             return Resp(200, {"ok": True})
 
+        def failing_player(url, *, format, options):  # noqa: A002
+            raise RuntimeError("RTMPS stream not live")
+
         http = RouterHttp(handler)
         backend = FakeNanitBackend(stream_status=nanit.STREAM_LIMIT_STATUS)
-        ms, _, pcs, players, _, _ = self._make_streamer(backend, http)
+        ms, _, pcs, players, _, _ = self._make_streamer(
+            backend, http, player_factory=failing_player
+        )
 
         asyncio.run(ms.reconcile_sessions())
         self.assertFalse(ms.has_active_streams)
         self.assertEqual(players, [])
         self.assertEqual(pcs, [])
+        self.assertEqual(backend.stop_calls, [])
         answers = http.calls_for("/monitors:answer")
         self.assertEqual(len(answers), 1)
         self.assertEqual(
             answers[0]["body"],
             {"session_id": "sess-busy", "state": "busy", "error_code": "stream_limit"},
         )
+
+    def test_stream_limit_403_snapshot_fallback_grabs_frame_without_stopping_other_client(self):
+        http = RouterHttp()
+        backend = FakeNanitBackend(snapshot_bytes=None, stream_status=nanit.STREAM_LIMIT_STATUS)
+        grabbed = []
+
+        def fake_grabber(url: str) -> bytes | None:
+            grabbed.append(url)
+            return b"\xff\xd8\xff\xe0live-shared-jpeg"
+
+        ms, _, _, _, _, _ = self._make_streamer(backend, http, frame_grabber=fake_grabber)
+        ok = asyncio.run(ms.upload_snapshot(BABY, CHILD, force=True))
+        self.assertTrue(ok)
+        self.assertEqual(grabbed, [backend.stream_url])
+        self.assertEqual(backend.stop_calls, [])
 
     def test_multi_viewer_fanout_and_clean_stop_when_last_viewer_leaves(self):
         current_sessions = [

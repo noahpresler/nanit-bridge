@@ -200,6 +200,7 @@ class _Upstream:
     readings_task: asyncio.Task | None = None
     idle_since: float | None = None
     stop_task: asyncio.Task | None = None
+    owns_push: bool = True
 
 
 class MonitorStreamer:
@@ -458,14 +459,15 @@ class MonitorStreamer:
                 rtmps_url, status = await self.nanit.start_stream(baby)
             except Exception:
                 return None
-            if status == nanit.STREAM_LIMIT_STATUS or not rtmps_url:
+            if not rtmps_url or (status is not None and status not in (200, nanit.STREAM_LIMIT_STATUS)):
                 return None
+            owns_push = status != nanit.STREAM_LIMIT_STATUS
             try:
                 return await asyncio.to_thread(self._frame_grabber, rtmps_url)
             except Exception:
                 return None
             finally:
-                if baby.uid not in self._upstreams and not self._has_in_flight_for(baby.uid):
+                if owns_push and baby.uid not in self._upstreams and not self._has_in_flight_for(baby.uid):
                     try:
                         await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
                     except Exception:
@@ -591,11 +593,15 @@ class MonitorStreamer:
                     # Best-effort keepalive: reconnect_on_failure=False avoids resetting the WS,
                     # and 403 STREAM_LIMIT_STATUS on an already-active push is expected & benign.
                     # Runs through idle_stop_grace too so Nanit keeps the warm RTMPS push alive.
-                    await self.nanit.start_stream(
+                    # If another client originally owned the push and later left, a 200 here
+                    # means we now own the push and should stop it on teardown.
+                    _, status = await self.nanit.start_stream(
                         upstream.baby,
                         rtmps_url=upstream.rtmps_url,
                         reconnect_on_failure=False,
                     )
+                    if status in (None, 200):
+                        upstream.owns_push = True
                 except Exception:
                     pass
         except asyncio.CancelledError:
@@ -656,11 +662,12 @@ class MonitorStreamer:
 
                 if upstream is None:
                     rtmps_url, status = await self.nanit.start_stream(baby)
-                    if status == nanit.STREAM_LIMIT_STATUS:
+                    is_stream_limit = status == nanit.STREAM_LIMIT_STATUS
+                    if is_stream_limit and not rtmps_url:
                         self._handled_sessions.add(sid)
                         await self._post_answer(sid, "busy", error_code="stream_limit")
                         return
-                    if not rtmps_url or (status is not None and status != 200):
+                    if not is_stream_limit and (not rtmps_url or (status is not None and status != 200)):
                         self._handled_sessions.add(sid)
                         if status in (404, 503):
                             await self._post_answer(sid, "offline", error_code="camera_off")
@@ -670,13 +677,21 @@ class MonitorStreamer:
                             await self._post_answer(sid, "failed", error_code="failed")
                         return
 
+                    owns_push = not is_stream_limit
                     try:
                         player = await self._open_player(rtmps_url)
+                        if getattr(player, "video", None) is None and getattr(player, "audio", None) is None:
+                            _stop_player(player)
+                            raise RuntimeError("Nanit stream has no media tracks")
                     except Exception as exc:
                         self.out(f"Monitor couldn't open Nanit stream: {exc}")
-                        await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
+                        if owns_push:
+                            await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
                         self._handled_sessions.add(sid)
-                        await self._post_answer(sid, "failed", error_code="failed")
+                        if is_stream_limit:
+                            await self._post_answer(sid, "busy", error_code="stream_limit")
+                        else:
+                            await self._post_answer(sid, "failed", error_code="failed")
                         return
 
                     relay = self._relay_factory()
@@ -686,6 +701,7 @@ class MonitorStreamer:
                         rtmps_url=rtmps_url,
                         player=player,
                         relay=relay,
+                        owns_push=owns_push,
                     )
                     self._upstreams[baby.uid] = upstream
                     self._streaming_event.set()
@@ -784,10 +800,11 @@ class MonitorStreamer:
         upstream.readings_task = None
 
         _stop_player(upstream.player)
-        try:
-            await self.nanit.stop_stream(upstream.baby, rtmps_url=upstream.rtmps_url)
-        except Exception:
-            pass
+        if upstream.owns_push:
+            try:
+                await self.nanit.stop_stream(upstream.baby, rtmps_url=upstream.rtmps_url)
+            except Exception:
+                pass
 
     async def close_session(self, session_id: str) -> None:
         """Close one viewer peer connection; keep upstream warm for `idle_stop_grace`s after the last viewer leaves."""
