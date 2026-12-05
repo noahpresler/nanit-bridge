@@ -4,8 +4,9 @@ Sends your Nanit camera's sleeps to [Miara](https://getmiara.com) as they happen
 
 - **Sleeps.** When Nanit sees the baby fall asleep, Miara shows a sleep that's still going. When Nanit sees them wake, the sleep gets its end. Once Nanit finishes its own record of that sleep, Miara takes Nanit's final times. It stays one entry the whole way through.
 - **What you log in the Nanit app.** Diapers (wet, dirty, mixed or dry), bottles (amount and formula or breast milk), nursing (each side's time), pumping, and naps typed in by hand. Change one in Nanit within two days and it changes in Miara too. Setup asks whether you want these. Log each one in one app, not both: Miara can't tell that a diaper logged twice is the same one.
-- **Room.** Temperature and humidity from the camera, every 10 minutes.
-- **Not sent:** Nanit's sleep scores, video, clips, photos, or who logged an entry. A comment typed on an entry in the Nanit app comes across as the entry's note. Solids, medicine, temperatures and growth can't come from a bridge yet.
+- **Room.** Temperature and humidity from the camera, every 10 minutes (and every minute while you're watching live).
+- **Live monitor and snapshots.** On a computer running `watch`, Miara can open a live WebRTC video and audio stream from your Nanit camera on demand (sharing one upstream Nanit stream when both parents watch at once) and pull fresh still snapshots. On Vercel (or with `NANIT_VIDEO=0`), the bridge runs in snapshot-only mode: still snapshots refresh on each check, with no live video.
+- **Not sent:** Nanit's sleep scores, recorded clips, or who logged an entry. A comment typed on an entry in the Nanit app comes across as the entry's note. Solids, medicine, temperatures and growth can't come from a bridge yet.
 - **Deleted in Nanit:** a bridge can't delete in Miara. Delete it in Miara too.
 
 Built from the [miara-bridge](https://github.com/noahpresler/miara-bridge) template.
@@ -24,7 +25,8 @@ The difference is how often it can look at Nanit. On a computer, the bridge keep
 | Baby wakes | Sleep ends in Miara 15 to 30 minutes later. Until then it still looks asleep. | Ends within a minute |
 | A nap shorter than about 15 minutes | Can arrive only once it's over, already finished | Shows while it happens |
 | Someone opens Miara | Nothing changes until the next check | Checks Nanit right away |
-| Room temperature and humidity | Every 15 to 30 minutes | Every 10 minutes |
+| Room temperature and humidity | Every 15 to 30 minutes | Every 10 minutes (every minute while watching live) |
+| Live monitor | Still snapshots only (no live video) | Live WebRTC video & audio on demand, plus still snapshots (`NANIT_VIDEO=0` for snapshots only) |
 | Keeping it running | Nothing to do | The computer has to stay on and awake; after a power cut or restart, see [below](#through-restarts-and-power-cuts-mac) |
 
 The times on each sleep end up the same either way: once Nanit finishes its own record, Miara takes Nanit's times. Only how soon you see it changes. Pick Vercel if you mostly look back at the day. Pick a computer if you check Miara to see whether the baby is still asleep.

@@ -38,4 +38,13 @@ if ! .venv/bin/python -c 'import aionanit, requests' 2>/dev/null; then
   fi
 fi
 
+if [ "${NANIT_VIDEO:-1}" != "0" ] && [ -f requirements-video.txt ] && ! .venv/bin/python -c 'import aiortc, av' 2>/dev/null; then
+  echo "Installing live monitor video support…"
+  if .venv/bin/python -m pip --version >/dev/null 2>&1; then
+    .venv/bin/python -m pip install -q -r requirements-video.txt || echo "Live video packages couldn't be installed; continuing with snapshots, sleeps, and room readings."
+  else
+    uv pip install -q -p .venv -r requirements-video.txt || echo "Live video packages couldn't be installed; continuing with snapshots, sleeps, and room readings."
+  fi
+fi
+
 exec .venv/bin/python bridge.py setup

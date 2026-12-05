@@ -59,13 +59,31 @@ def has_browser() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+DEFAULT_SCOPES = ["write:events", "write:observations", "write:monitors"]
+
+
 class LinkError(Exception):
     pass
 
 
+def _is_scope_rejection(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("write:monitors", "scope", "invalid", "400", "422"))
+
+
 def start(client, name: str, scopes: list[str]) -> dict:
-    """POST /links: {token, code, url, expires_in, interval}."""
-    return client.request("POST", "/links", {"name": name, "scopes": scopes})
+    """POST /links: {token, code, url, expires_in, interval}.
+
+    Falls back to omitting `write:monitors` if an older Miara server rejects that scope.
+    """
+    try:
+        return client.request("POST", "/links", {"name": name, "scopes": scopes})
+    except Exception as exc:
+        if "write:monitors" in scopes and _is_scope_rejection(exc):
+            fallback = [s for s in scopes if s != "write:monitors"]
+            if fallback:
+                return client.request("POST", "/links", {"name": name, "scopes": fallback})
+        raise
 
 
 def wait(client, link: dict, sleep=time.sleep, clock=time.monotonic) -> str:
@@ -84,7 +102,7 @@ def wait(client, link: dict, sleep=time.sleep, clock=time.monotonic) -> str:
 def connect(client, name: str = "Device bridge", scopes: list[str] | None = None, out=print, sleep=time.sleep,
             clock=time.monotonic, open_browser=None) -> tuple[str, list[dict]]:
     """Gets a token by sign-in link. Returns it with the children it may write to."""
-    scopes = scopes or ["write:events", "write:observations"]
+    scopes = list(scopes) if scopes is not None else list(DEFAULT_SCOPES)
     link = start(client, name, scopes)
     url, code = link["url"], link["code"]
     opened = False

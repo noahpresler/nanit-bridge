@@ -4,3 +4,4 @@ install.sh
 guide.py
 README.md
 .env*
+requirements-video.txt
