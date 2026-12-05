@@ -751,15 +751,15 @@ class NanitCameraWrapperTests(unittest.TestCase):
         )
 
         async def run():
-            await ms.register_monitors()
+            await ms.register_all()
             ok = await ms.upload_snapshot(BABY, CHILD, force=True)
             self.assertTrue(ok)
 
         asyncio.run(run())
         self.assertEqual(len(grabbed), 1)
-        self.assertEqual(len(backend.started), 1)
-        self.assertEqual(len(backend.stopped), 1)
-        snaps = [c for c in http.calls if c[1].endswith("/monitors:snapshot")]
+        self.assertEqual(len(backend.start_calls), 1)
+        self.assertEqual(len(backend.stop_calls), 1)
+        snaps = http.calls_for("/monitors:snapshot")
         self.assertEqual(len(snaps), 1)
 
 
