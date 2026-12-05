@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import fractions
 import io
 import os
 import sys
@@ -20,7 +21,15 @@ from typing import Any, Callable
 import nanit
 
 try:
-    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+    from aiortc import (
+        RTCConfiguration,
+        RTCIceServer,
+        RTCPeerConnection,
+        RTCRtpSender,
+        RTCSessionDescription,
+    )
+    from aiortc.codecs import h264 as _aiortc_h264
+    from aiortc.codecs import vpx as _aiortc_vpx
     from aiortc.contrib.media import MediaPlayer, MediaRelay
     import av  # noqa: F401
 
@@ -29,24 +38,124 @@ except ImportError:
     RTCConfiguration = None
     RTCIceServer = None
     RTCPeerConnection = None
+    RTCRtpSender = None
     RTCSessionDescription = None
+    _aiortc_h264 = None
+    _aiortc_vpx = None
     MediaPlayer = None
     MediaRelay = None
     av = None
     HAS_WEBRTC = False
 
 
+H264_DEFAULT_BITRATE = 4_000_000
+H264_MIN_BITRATE = 1_500_000
+H264_MAX_BITRATE = 8_000_000
+VP8_DEFAULT_BITRATE = 3_000_000
+VP8_MIN_BITRATE = 1_000_000
+VP8_MAX_BITRATE = 6_000_000
+
+
+def _configure_high_quality_video() -> None:
+    """Tune aiortc's video encoders for crisp 1080p nursery video (especially when pinch-zoomed).
+
+    aiortc defaults to VP8 @ 500 kbps (and H.264 level 3.1 @ 1 Mbps) with a 30 fps rate-control
+    timebase — which crushes Nanit's 10 fps 1080p stream down to ~166 kbps of blurry macroblocks.
+    Raising bitrates and using H.264 level 4.1 (`veryfast`, `zerolatency`) preserves full 1080p
+    detail with hardware decoding on iOS & Android.
+    """
+    if not HAS_WEBRTC or _aiortc_h264 is None or _aiortc_vpx is None:
+        return
+
+    _aiortc_h264.DEFAULT_BITRATE = H264_DEFAULT_BITRATE
+    _aiortc_h264.MIN_BITRATE = H264_MIN_BITRATE
+    _aiortc_h264.MAX_BITRATE = H264_MAX_BITRATE
+
+    _aiortc_vpx.DEFAULT_BITRATE = VP8_DEFAULT_BITRATE
+    _aiortc_vpx.MIN_BITRATE = VP8_MIN_BITRATE
+    _aiortc_vpx.MAX_BITRATE = VP8_MAX_BITRATE
+
+    encoder_cls = getattr(_aiortc_h264, "H264Encoder", None)
+    if encoder_cls is not None and not getattr(encoder_cls, "_miara_1080p_patched", False):
+        max_fps = getattr(_aiortc_h264, "MAX_FRAME_RATE", 30)
+
+        def _encode_frame_1080p(self: Any, frame: Any, force_keyframe: bool):
+            if self.codec and (
+                frame.width != self.codec.width
+                or frame.height != self.codec.height
+                or abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate > 0.1
+            ):
+                self.reset()
+
+            if force_keyframe:
+                frame.pict_type = av.video.frame.PictureType.I
+            else:
+                frame.pict_type = av.video.frame.PictureType.NONE
+
+            if self.codec is None:
+                self.codec = av.CodecContext.create("libx264", "w")
+                self.codec.width = frame.width
+                self.codec.height = frame.height
+                self.codec.bit_rate = self.target_bitrate
+                self.codec.pix_fmt = "yuv420p"
+                self.codec.framerate = fractions.Fraction(max_fps, 1)
+                self.codec.time_base = fractions.Fraction(1, max_fps)
+                self.codec.options = {
+                    "level": "41",
+                    "preset": "veryfast",
+                    "tune": "zerolatency",
+                }
+                self.codec.profile = "Baseline"
+
+            data_to_send = b""
+            for package in self.codec.encode(frame):
+                data_to_send += bytes(package)
+
+            if data_to_send:
+                yield from self._split_bitstream(data_to_send)
+
+        encoder_cls._encode_frame = _encode_frame_1080p
+        encoder_cls._miara_1080p_patched = True
+
+
+_configure_high_quality_video()
+
+
+def _prefer_h264_codecs(pc: Any) -> None:
+    """Prefer H.264 before VP8 on video transceivers so phones use hardware 1080p decoding.
+
+    Must be called after `pc.addTrack(video)` and before `pc.setRemoteDescription(offer)`.
+    Keeps VP8 and RTX codecs as fallbacks.
+    """
+    if RTCRtpSender is None or not hasattr(pc, "getTransceivers"):
+        return
+    try:
+        caps = RTCRtpSender.getCapabilities("video")
+        codecs = list(getattr(caps, "codecs", None) or [])
+        if not codecs:
+            return
+        h264_codecs = [c for c in codecs if getattr(c, "mimeType", "").lower() == "video/h264"]
+        if not h264_codecs:
+            return
+        preferred = h264_codecs + [c for c in codecs if getattr(c, "mimeType", "").lower() != "video/h264"]
+        for transceiver in pc.getTransceivers():
+            if getattr(transceiver, "kind", None) == "video" and hasattr(transceiver, "setCodecPreferences"):
+                transceiver.setCodecPreferences(preferred)
+    except Exception:
+        pass
+
+
 def _default_frame_grabber(rtmps_url: str) -> bytes | None:
-    """Decode one keyframe from an RTMPS FLV stream and encode it as a ~35 KB JPEG."""
+    """Decode one keyframe from an RTMPS FLV stream and encode it as a crisp JPEG snapshot."""
     if av is None:
         return None
     container = av.open(rtmps_url, format="flv", options=PLAYER_OPTIONS, timeout=10)
     try:
         for frame in container.decode(video=0):
-            w, h = frame.width or 960, frame.height or 540
-            if w > 960:
-                h = max(2, int(round(h * (960 / w))) & ~1)
-                w = 960
+            w, h = frame.width or 1280, frame.height or 720
+            if w > 1280:
+                h = max(2, int(round(h * (1280 / w))) & ~1)
+                w = 1280
             scaled = frame.reformat(width=w, height=h, format="yuvj420p")
             buf = io.BytesIO()
             out = av.open(buf, mode="w", format="image2pipe")
@@ -734,6 +843,7 @@ class MonitorStreamer:
                     audio_track = getattr(upstream.player, "audio", None)
                     if video_track is not None:
                         pc.addTrack(upstream.relay.subscribe(video_track))
+                        _prefer_h264_codecs(pc)
                     if audio_track is not None:
                         pc.addTrack(upstream.relay.subscribe(audio_track))
 

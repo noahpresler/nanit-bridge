@@ -383,6 +383,47 @@ class StreamerTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    @unittest.skipUnless(streamer.HAS_WEBRTC, "aiortc not installed")
+    def test_high_quality_1080p_h264_tuning_and_codec_preference(self):
+        from aiortc import RTCPeerConnection, MediaStreamTrack
+        from aiortc.codecs import h264 as aiortc_h264, vpx as aiortc_vpx
+
+        self.assertEqual(aiortc_h264.DEFAULT_BITRATE, streamer.H264_DEFAULT_BITRATE)
+        self.assertEqual(aiortc_h264.MAX_BITRATE, streamer.H264_MAX_BITRATE)
+        self.assertEqual(aiortc_vpx.DEFAULT_BITRATE, streamer.VP8_DEFAULT_BITRATE)
+        self.assertTrue(getattr(aiortc_h264.H264Encoder, "_miara_1080p_patched", False))
+
+        class _DummyVideo(MediaStreamTrack):
+            kind = "video"
+            async def recv(self):
+                await asyncio.sleep(1)
+
+        async def run():
+            client = RTCPeerConnection()
+            client.addTransceiver("video", direction="recvonly")
+            offer = await client.createOffer()
+            await client.setLocalDescription(offer)
+
+            server = RTCPeerConnection()
+            server.addTrack(_DummyVideo())
+            streamer._prefer_h264_codecs(server)
+            await server.setRemoteDescription(offer)
+            answer = await server.createAnswer()
+
+            # Verify H264 payload type appears first on the m=video line
+            m_video = next(l for l in answer.sdp.splitlines() if l.startswith("m=video "))
+            first_pt = m_video.split()[3]
+            rtpmaps = {
+                l.split(":")[1].split()[0]: l.split(":")[1].split()[1]
+                for l in answer.sdp.splitlines()
+                if l.startswith("a=rtpmap:")
+            }
+            self.assertTrue(rtpmaps[first_pt].upper().startswith("H264/"))
+            await client.close()
+            await server.close()
+
+        asyncio.run(run())
+
     def test_stream_limit_403_plays_existing_cloud_stream_without_stopping_other_client(self):
         current_sessions = [
             {"id": "sess-shared", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
