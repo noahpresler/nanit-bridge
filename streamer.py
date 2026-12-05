@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import os
 import sys
 import uuid
@@ -30,7 +31,43 @@ except ImportError:
     RTCSessionDescription = None
     MediaPlayer = None
     MediaRelay = None
+    av = None
     HAS_WEBRTC = False
+
+
+def _default_frame_grabber(rtmps_url: str) -> bytes | None:
+    """Decode one keyframe from an RTMPS FLV stream and encode it as a ~35 KB JPEG."""
+    if av is None:
+        return None
+    container = av.open(rtmps_url, format="flv", options=PLAYER_OPTIONS, timeout=10)
+    try:
+        for frame in container.decode(video=0):
+            w, h = frame.width or 960, frame.height or 540
+            if w > 960:
+                h = max(2, int(round(h * (960 / w))) & ~1)
+                w = 960
+            scaled = frame.reformat(width=w, height=h, format="yuvj420p")
+            buf = io.BytesIO()
+            out = av.open(buf, mode="w", format="image2pipe")
+            stream = out.add_stream("mjpeg", rate=1)
+            stream.width = w
+            stream.height = h
+            stream.pix_fmt = "yuvj420p"
+            for pkt in stream.encode(scaled):
+                out.mux(pkt)
+            for pkt in stream.encode(None):
+                out.mux(pkt)
+            out.close()
+            data = buf.getvalue()
+            return data if data.startswith(b"\xff\xd8\xff") else None
+    except Exception:
+        return None
+    finally:
+        try:
+            container.close()
+        except Exception:
+            pass
+    return None
 
 
 SNAPSHOT_EVERY = timedelta(minutes=5)
@@ -183,6 +220,7 @@ class MonitorStreamer:
         readings_interval: float = STREAM_READINGS_INTERVAL,
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
+        frame_grabber: Callable[[str], bytes | None] | None = None,
     ):
         self.nanit = nanit_client
         self.client = client
@@ -199,6 +237,7 @@ class MonitorStreamer:
         self._relay_factory = relay_factory or _default_relay_factory
         self._sdp_factory = sdp_factory or _default_sdp_factory
         self._player_in_thread = (player_factory is None) if player_in_thread is None else player_in_thread
+        self._frame_grabber = frame_grabber or _default_frame_grabber
 
         self.ice_gather_timeout = ice_gather_timeout
         self.reconcile_interval = reconcile_interval
@@ -347,6 +386,8 @@ class MonitorStreamer:
         if not force and last is not None and now - last < self.snapshot_every:
             return False
         data = await self.nanit.snapshot(baby)
+        if not data and self.video_capable:
+            data = await self._capture_stream_snapshot(baby)
         if not data:
             return False
         body = {
@@ -363,6 +404,39 @@ class MonitorStreamer:
         self._last_snapshot_at[baby.uid] = now
         self.state.setdefault("snapshot_at", {})[baby.uid] = _iso(now)
         return True
+
+    async def _capture_stream_snapshot(self, baby: nanit.Baby) -> bytes | None:
+        """Fallback when Nanit's REST /snapshot returns nothing: grab one JPEG frame from RTMPS."""
+        if not baby.camera_uid:
+            return None
+        existing = self._upstreams.get(baby.uid)
+        if existing is not None:
+            try:
+                return await asyncio.to_thread(self._frame_grabber, existing.rtmps_url)
+            except Exception:
+                return None
+        async with self._lock_for(baby.uid):
+            existing = self._upstreams.get(baby.uid)
+            if existing is not None:
+                try:
+                    return await asyncio.to_thread(self._frame_grabber, existing.rtmps_url)
+                except Exception:
+                    return None
+            try:
+                rtmps_url, status = await self.nanit.start_stream(baby)
+            except Exception:
+                return None
+            if status == nanit.STREAM_LIMIT_STATUS or not rtmps_url:
+                return None
+            try:
+                return await asyncio.to_thread(self._frame_grabber, rtmps_url)
+            except Exception:
+                return None
+            finally:
+                try:
+                    await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
+                except Exception:
+                    pass
 
     async def upload_snapshots(self, *, force: bool = False, now: datetime | None = None) -> int:
         """Upload snapshots for all mapped babies. Returns how many were uploaded."""

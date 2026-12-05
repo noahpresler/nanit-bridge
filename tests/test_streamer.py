@@ -728,6 +728,40 @@ class NanitCameraWrapperTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_snapshot_falls_back_to_rtmps_frame_and_stops_stream(self):
+        backend = FakeNanitBackend(snapshot_bytes=None)
+        http = RouterHttp()
+        grabbed: list[str] = []
+
+        def fake_grabber(url: str) -> bytes | None:
+            grabbed.append(url)
+            return JPEG_BYTES
+
+        n = nanit.Nanit(rest=backend)
+        ms = streamer.MonitorStreamer(
+            n,
+            make_client(http),
+            {BABY.uid: CHILD},
+            state={},
+            pc_factory=FakePeerConnection,
+            player_factory=lambda u, **kw: FakePlayer(u, **kw),
+            relay_factory=FakeRelay,
+            sdp_factory=FakeSDP,
+            frame_grabber=fake_grabber,
+        )
+
+        async def run():
+            await ms.register_monitors()
+            ok = await ms.upload_snapshot(BABY, CHILD, force=True)
+            self.assertTrue(ok)
+
+        asyncio.run(run())
+        self.assertEqual(len(grabbed), 1)
+        self.assertEqual(len(backend.started), 1)
+        self.assertEqual(len(backend.stopped), 1)
+        snaps = [c for c in http.calls if c[1].endswith("/monitors:snapshot")]
+        self.assertEqual(len(snaps), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
