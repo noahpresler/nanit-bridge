@@ -950,6 +950,17 @@ def next_interval(state: dict, now: datetime) -> int:
     return WATCH_QUIET
 
 
+def _consume_task_exception(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        print(f"{stamp()} Background task failed: {exc}", file=sys.stderr)
+
+
 async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datetime) -> bool:
     """React to a wake reason from GET /wait. Returns True if a full sleep/room sync should run now."""
     if why == "monitor_watch":
@@ -959,12 +970,12 @@ async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datet
                 monitor.set_babies(await n.babies())
             except Exception:
                 pass
-        await asyncio.gather(
-            monitor.reconcile_sessions(),
-            monitor.upload_snapshots(force=True, now=now),
-            monitor.push_room_readings(now=now),
-            return_exceptions=True,
-        )
+        # Push fresh room readings in the background so WebRTC setup starts with zero
+        # contention. Do NOT upload snapshots here: fallback RTMPS frame grabs acquire
+        # the per-baby lock and stop the camera stream right as the viewer connects.
+        room_task = asyncio.create_task(monitor.push_room_readings(now=now))
+        room_task.add_done_callback(_consume_task_exception)
+        await monitor.reconcile_sessions()
         return False
     if why == "monitor_stop":
         print(f"{stamp()} Miara asked to stop live monitor.")
@@ -1004,36 +1015,84 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
     backoff = 0
     next_sync_at = 0.0
     startup_reconciled = False
+    sync_task: asyncio.Task | None = None
+    sync_again = False
+    bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_bg(coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            bg_tasks.discard(t)
+            _consume_task_exception(t)
+
+        task.add_done_callback(_done)
+        return task
+
+    async def _run_sync() -> None:
+        nonlocal backoff, next_sync_at, startup_reconciled, sync_again
+        while True:
+            sync_again = False
+            now = datetime.now(timezone.utc)
+            try:
+                await sync_once(n, client, state, children, now, quiet=True, monitor=monitor)
+                save_state(state_path, state)
+                backoff = 0
+                next_sync_at = time.monotonic() + next_interval(state, now)
+                if not startup_reconciled:
+                    startup_reconciled = True
+                    if monitor.video_capable:
+                        _spawn_bg(monitor.warm_cameras())
+                    await monitor.reconcile_sessions()
+            except DailyLimit as exc:
+                print(f"{stamp()} Stopped for now: {exc}", file=sys.stderr)
+                next_sync_at = time.monotonic() + 3600
+                return
+            except (BridgeError, nanit.NanitError) as exc:
+                backoff = min(max(backoff * 2, 60), WATCH_MAX_BACKOFF)
+                print(f"{stamp()} {exc} Trying again in {backoff // 60 or 1} min.", file=sys.stderr)
+                next_sync_at = time.monotonic() + backoff
+                return
+            if not sync_again:
+                return
+
+    def _trigger_sync() -> None:
+        nonlocal sync_task, sync_again, next_sync_at
+        if sync_task is not None and not sync_task.done():
+            sync_again = True
+            return
+        now = datetime.now(timezone.utc)
+        next_sync_at = time.monotonic() + next_interval(state, now)
+        sync_task = asyncio.create_task(_run_sync())
+        sync_task.add_done_callback(_consume_task_exception)
+
     reconcile_task = asyncio.create_task(monitor.reconcile_loop())
     try:
         while True:
-            now = datetime.now(timezone.utc)
             if time.monotonic() >= next_sync_at:
-                try:
-                    await sync_once(n, client, state, children, now, quiet=True, monitor=monitor)
-                    save_state(state_path, state)
-                    backoff = 0
-                    next_sync_at = time.monotonic() + next_interval(state, now)
-                    if not startup_reconciled:
-                        startup_reconciled = True
-                        await monitor.reconcile_sessions()
-                except DailyLimit as exc:
-                    print(f"{stamp()} Stopped for now: {exc}", file=sys.stderr)
-                    next_sync_at = time.monotonic() + 3600
-                except (BridgeError, nanit.NanitError) as exc:
-                    backoff = min(max(backoff * 2, 60), WATCH_MAX_BACKOFF)
-                    print(f"{stamp()} {exc} Trying again in {backoff // 60 or 1} min.", file=sys.stderr)
-                    next_sync_at = time.monotonic() + backoff
+                _trigger_sync()
             wait = max(1.0, next_sync_at - time.monotonic())
             why = await wait_for_next(client, wait, state)
-            if await handle_wake(why, n, monitor, datetime.now(timezone.utc)):
-                next_sync_at = 0.0
+            if why == "timeout":
+                if time.monotonic() >= next_sync_at - 1.5:
+                    _trigger_sync()
+            elif await handle_wake(why, n, monitor, datetime.now(timezone.utc)):
+                _trigger_sync()
+                if why == "app_opened" and monitor.video_capable and not monitor.disabled:
+                    _spawn_bg(monitor.reconcile_sessions())
     finally:
-        reconcile_task.cancel()
-        try:
-            await reconcile_task
-        except asyncio.CancelledError:
-            pass
+        tasks_to_cancel: list[asyncio.Task] = [reconcile_task]
+        if sync_task is not None and not sync_task.done():
+            tasks_to_cancel.append(sync_task)
+        tasks_to_cancel.extend(t for t in list(bg_tasks) if not t.done())
+        for t in tasks_to_cancel:
+            t.cancel()
+        for t in tasks_to_cancel:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
         await monitor.close_all()
 
 

@@ -116,6 +116,7 @@ class Nanit:
         self._http = None
         self._client = None
         self._cameras: dict[str, Any] = {}
+        self._camera_locks: dict[str, asyncio.Lock] = {}
         self._night_vision: dict[str, bool] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -201,17 +202,42 @@ class Nanit:
 
     # -- camera ------------------------------------------------------------------------------
 
+    def _camera_lock(self, camera_uid: str) -> asyncio.Lock:
+        lock = self._camera_locks.get(camera_uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._camera_locks[camera_uid] = lock
+        return lock
+
     async def _camera(self, baby: Baby):
         """Return a started aionanit camera client for `baby`, reusing any open connection."""
         if not baby.camera_uid or self._client is None:
             return None
         cam = self._cameras.get(baby.camera_uid)
-        if cam is None:
-            local_ip = os.environ.get("NANIT_CAMERA_IP") or None
-            cam = self._client.camera(baby.camera_uid, baby.uid, prefer_local=bool(local_ip), local_ip=local_ip)
-            await asyncio.wait_for(cam.async_start(), 30)
-            self._cameras[baby.camera_uid] = cam
-        return cam
+        if cam is not None:
+            return cam
+        async with self._camera_lock(baby.camera_uid):
+            cam = self._cameras.get(baby.camera_uid)
+            if cam is None:
+                local_ip = os.environ.get("NANIT_CAMERA_IP") or None
+                cam = self._client.camera(baby.camera_uid, baby.uid, prefer_local=bool(local_ip), local_ip=local_ip)
+                await asyncio.wait_for(cam.async_start(), 30)
+                self._cameras[baby.camera_uid] = cam
+            return cam
+
+    async def warm_camera(self, baby: Baby) -> bool:
+        """Pre-connect the camera's control WebSocket so live streaming starts without handshake delay."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "warm_camera", None)
+            if callable(fn):
+                return bool(await _maybe_await(fn(baby)))
+            return False
+        if not baby.camera_uid or self._client is None:
+            return False
+        try:
+            return (await self._camera(baby)) is not None
+        except Exception:
+            return False
 
     async def room(self, baby: Baby) -> tuple[float | None, float | None]:
         """(°C, % humidity) from the camera, or (None, None) when it's asleep or unreachable.
