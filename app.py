@@ -24,7 +24,7 @@ from page import PAGE
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 CONFIG, STATE, STATUS, LINK = "config.json", "state.json", "status.json", "link.json"
-SCOPES = ["write:events", "write:observations"]
+SCOPES = ["write:events", "write:observations", "write:monitors"]
 BUSY = "A check is running right now. Try again in a minute."
 
 
@@ -141,7 +141,9 @@ async def check_once(cfg: dict, now: datetime) -> dict | None:
     client = miara(cfg)
     try:
         async with nanit.Nanit(rest=nanit_rest(cfg)) as n:
-            return await bridge.sync_once(n, client, state, cfg["children"], now, quiet=True)
+            return await bridge.sync_once(
+                n, client, state, cfg["children"], now, quiet=True, sync_monitors=not sandbox()
+            )
     finally:
         db().put_json(STATE, state)
 

@@ -28,6 +28,13 @@ HEADERS = {"nanit-api-version": "1", "Accept": "application/json"}
 
 # Feed event keys that say where the baby is. Anything else (MOTION, SOUND, VISIT…) is ignored.
 SLEEP_KEYS = {"FELL_ASLEEP", "PUT_TO_SLEEP", "WOKE_UP", "REMOVED_ASLEEP", "PUT_IN_BED", "REMOVED", "LEAVING"}
+STREAM_LIMIT_STATUS = 403
+
+
+async def _maybe_await(value):
+    if asyncio.iscoroutine(value) or isinstance(value, asyncio.Future):
+        return await value
+    return value
 
 
 class NanitError(Exception):
@@ -109,6 +116,7 @@ class Nanit:
         self._http = None
         self._client = None
         self._cameras: dict[str, Any] = {}
+        self._night_vision: dict[str, bool] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -193,6 +201,18 @@ class Nanit:
 
     # -- camera ------------------------------------------------------------------------------
 
+    async def _camera(self, baby: Baby):
+        """Return a started aionanit camera client for `baby`, reusing any open connection."""
+        if not baby.camera_uid or self._client is None:
+            return None
+        cam = self._cameras.get(baby.camera_uid)
+        if cam is None:
+            local_ip = os.environ.get("NANIT_CAMERA_IP") or None
+            cam = self._client.camera(baby.camera_uid, baby.uid, prefer_local=bool(local_ip), local_ip=local_ip)
+            await asyncio.wait_for(cam.async_start(), 30)
+            self._cameras[baby.camera_uid] = cam
+        return cam
+
     async def room(self, baby: Baby) -> tuple[float | None, float | None]:
         """(°C, % humidity) from the camera, or (None, None) when it's asleep or unreachable.
 
@@ -200,20 +220,106 @@ class Nanit:
         network when NANIT_CAMERA_IP is set) and keeps it open for later calls.
         """
         if self._rest_override is not None:
-            return getattr(self._rest_override, "room", lambda b: (None, None))(baby)
+            return await _maybe_await(getattr(self._rest_override, "room", lambda b: (None, None))(baby))
         if not baby.camera_uid:
             return None, None
-        cam = self._cameras.get(baby.camera_uid)
         try:
+            cam = await self._camera(baby)
             if cam is None:
-                local_ip = os.environ.get("NANIT_CAMERA_IP") or None
-                cam = self._client.camera(baby.camera_uid, baby.uid, prefer_local=bool(local_ip), local_ip=local_ip)
-                await asyncio.wait_for(cam.async_start(), 30)
-                self._cameras[baby.camera_uid] = cam
+                return None, None
             sensors = await asyncio.wait_for(cam.async_get_sensor_data(), 20)
         except Exception:
             return None, None
+        night = getattr(sensors, "night", getattr(sensors, "is_night", None))
+        if isinstance(night, bool):
+            self._night_vision[baby.uid] = night
         return sensors.temperature, sensors.humidity
+
+    def night_vision(self, baby: Baby) -> bool | None:
+        """Whether night vision / dark mode was reported by the camera, or None if unknown."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "night_vision", None)
+            return fn(baby) if callable(fn) else None
+        if baby.uid in self._night_vision:
+            return self._night_vision[baby.uid]
+        cam = self._cameras.get(baby.camera_uid)
+        if cam is not None:
+            sensors = getattr(getattr(cam, "state", None), "sensors", None)
+            night = getattr(sensors, "night", getattr(sensors, "is_night", None))
+            if isinstance(night, bool):
+                return night
+        return None
+
+    async def snapshot(self, baby: Baby) -> bytes | None:
+        """Fetch a still image snapshot (usually JPEG) from Nanit, or None if unavailable."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "snapshot", None)
+            return await _maybe_await(fn(baby)) if callable(fn) else None
+        if self._client is None or not baby.uid:
+            return None
+        try:
+            cam = self._cameras.get(baby.camera_uid) if baby.camera_uid else None
+            if cam is None:
+                cam = self._client.camera(baby.camera_uid or baby.uid, baby.uid)
+            return await asyncio.wait_for(cam.async_get_snapshot(), 20)
+        except Exception:
+            return None
+
+    async def start_stream(
+        self,
+        baby: Baby,
+        *,
+        rtmps_url: str | None = None,
+        reconnect_on_failure: bool = True,
+    ) -> tuple[str | None, int | None]:
+        """Request the camera to start pushing its RTMPS stream.
+
+        Returns `(rtmps_url, status_code)`. A 403 (`STREAM_LIMIT_STATUS`) is returned
+        cleanly without raising so the caller can report `busy` (`stream_limit`).
+        """
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "start_stream", None)
+            if not callable(fn):
+                return None, None
+            try:
+                return await _maybe_await(fn(baby, rtmps_url=rtmps_url, reconnect_on_failure=reconnect_on_failure))
+            except TypeError:
+                return await _maybe_await(fn(baby))
+        if not baby.camera_uid or self._client is None:
+            return None, None
+        try:
+            cam = await self._camera(baby)
+            if cam is None:
+                return None, None
+            url = rtmps_url or await asyncio.wait_for(cam.async_get_stream_rtmps_url(), 15)
+            status = await asyncio.wait_for(
+                cam.async_start_streaming(rtmps_url=url, reconnect_on_failure=reconnect_on_failure),
+                20,
+            )
+            return url, status
+        except Exception:
+            return None, None
+
+    async def stop_stream(self, baby: Baby, rtmps_url: str | None = None) -> None:
+        """Ask the camera to stop pushing its RTMPS stream."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "stop_stream", None)
+            if callable(fn):
+                try:
+                    await _maybe_await(fn(baby, rtmps_url=rtmps_url))
+                except TypeError:
+                    await _maybe_await(fn(baby))
+            return
+        cam = self._cameras.get(baby.camera_uid)
+        if cam is None:
+            return
+        try:
+            await asyncio.wait_for(
+                cam.async_stop_streaming(rtmps_url=rtmps_url, reconnect_on_failure=False),
+                15,
+            )
+        except Exception:
+            pass
 
 
 # -- setup ---------------------------------------------------------------------------------

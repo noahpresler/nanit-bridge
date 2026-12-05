@@ -1,0 +1,729 @@
+"""Live monitor streaming (WebRTC), snapshots, and real-time room readings for Miara.
+
+Works cleanly on both:
+- A computer running `bridge.py watch` with `aiortc` + `av` installed (`webrtc_signaled`), and
+- Serverless / Vercel or `NANIT_VIDEO=0` environments without `aiortc`/`av` (`snapshot_only`).
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import sys
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+import nanit
+
+try:
+    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+    from aiortc.contrib.media import MediaPlayer, MediaRelay
+    import av  # noqa: F401
+
+    HAS_WEBRTC = True
+except ImportError:
+    RTCConfiguration = None
+    RTCIceServer = None
+    RTCPeerConnection = None
+    RTCSessionDescription = None
+    MediaPlayer = None
+    MediaRelay = None
+    HAS_WEBRTC = False
+
+
+SNAPSHOT_EVERY = timedelta(minutes=5)
+RECONCILE_INTERVAL = 10.0
+KEEPALIVE_INTERVAL = 25.0
+STREAM_READINGS_INTERVAL = 60.0
+ICE_GATHER_TIMEOUT = 4.0
+PLAYER_OPEN_TIMEOUT = 15.0
+
+PLAYER_OPTIONS: dict[str, str] = {
+    "rtmp_live": "live",
+    "fflags": "nobuffer",
+    "flags": "low_delay",
+    "probesize": "500000",
+    "analyzeduration": "500000",
+}
+
+ACTIVE_SERVER_STATES = frozenset({"requested", "answered", "active", "connected", "connecting"})
+TERMINAL_PC_STATES = frozenset({"failed", "closed", "disconnected"})
+
+
+def video_enabled() -> bool:
+    """Whether live WebRTC video streaming is available and enabled in this environment."""
+    if os.environ.get("NANIT_VIDEO", "1") == "0":
+        return False
+    if os.environ.get("VERCEL"):
+        return False
+    return HAS_WEBRTC
+
+
+def detect_image_content_type(data: bytes) -> str:
+    """Return the MIME type for a still image snapshot based on magic bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"GIF8"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def is_monitors_unavailable(exc: Exception) -> tuple[bool, str]:
+    """Detect whether a Miara error means /monitors isn't supported or lacks write:monitors scope."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("scope", "403", "write:monitors", "forbidden")):
+        return True, "scope"
+    if any(tok in msg for tok in ("not_found", "404")):
+        return True, "not_found"
+    return False, ""
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _iso_minute(now: datetime) -> str:
+    return now.astimezone(timezone.utc).replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso(now: datetime) -> str:
+    return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stop_player(player: Any) -> None:
+    """Stop MediaPlayer tracks and close underlying container safely."""
+    if player is None:
+        return
+    for attr in ("video", "audio"):
+        track = getattr(player, attr, None)
+        if track is not None and hasattr(track, "stop"):
+            try:
+                track.stop()
+            except Exception:
+                pass
+    close = getattr(player, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _default_pc_factory(ice_servers: list[dict]) -> Any:
+    servers = []
+    for entry in ice_servers or []:
+        urls = entry.get("urls")
+        if not urls:
+            continue
+        kw: dict[str, Any] = {"urls": urls}
+        if entry.get("username"):
+            kw["username"] = entry["username"]
+        if entry.get("credential"):
+            kw["credential"] = entry["credential"]
+        servers.append(RTCIceServer(**kw))
+    config = RTCConfiguration(iceServers=servers) if servers else RTCConfiguration()
+    return RTCPeerConnection(configuration=config)
+
+
+def _default_player_factory(url: str, *, format: str, options: dict[str, str]) -> Any:  # noqa: A002
+    return MediaPlayer(url, format=format, options=options)
+
+
+def _default_relay_factory() -> Any:
+    return MediaRelay()
+
+
+def _default_sdp_factory(sdp: str, type: str) -> Any:  # noqa: A002
+    return RTCSessionDescription(sdp=sdp, type=type)
+
+
+@dataclass
+class _Upstream:
+    baby: nanit.Baby
+    child_id: str
+    rtmps_url: str
+    player: Any
+    relay: Any
+    sessions: dict[str, Any] = field(default_factory=dict)
+    keepalive_task: asyncio.Task | None = None
+    readings_task: asyncio.Task | None = None
+
+
+class MonitorStreamer:
+    """Manages Miara monitor registration, snapshots, and per-baby WebRTC fan-out."""
+
+    def __init__(
+        self,
+        nanit_client: nanit.Nanit,
+        client: Any,
+        children: dict[str, str],
+        *,
+        state: dict | None = None,
+        snapshot_only: bool = False,
+        out: Callable[[str], None] | None = None,
+        pc_factory: Callable[[list[dict]], Any] | None = None,
+        player_factory: Callable[..., Any] | None = None,
+        relay_factory: Callable[[], Any] | None = None,
+        sdp_factory: Callable[[str, str], Any] | None = None,
+        ice_gather_timeout: float = ICE_GATHER_TIMEOUT,
+        reconcile_interval: float = RECONCILE_INTERVAL,
+        keepalive_interval: float = KEEPALIVE_INTERVAL,
+        readings_interval: float = STREAM_READINGS_INTERVAL,
+        snapshot_every: timedelta = SNAPSHOT_EVERY,
+        player_in_thread: bool | None = None,
+    ):
+        self.nanit = nanit_client
+        self.client = client
+        self.children = dict(children or {})
+        self.state = state if state is not None else {}
+        self.snapshot_only = snapshot_only
+        self.out = out or (lambda msg: print(msg, file=sys.stderr))
+
+        self._has_custom_webrtc = (
+            pc_factory is not None and player_factory is not None and relay_factory is not None
+        )
+        self._pc_factory = pc_factory or _default_pc_factory
+        self._player_factory = player_factory or _default_player_factory
+        self._relay_factory = relay_factory or _default_relay_factory
+        self._sdp_factory = sdp_factory or _default_sdp_factory
+        self._player_in_thread = (player_factory is None) if player_in_thread is None else player_in_thread
+
+        self.ice_gather_timeout = ice_gather_timeout
+        self.reconcile_interval = reconcile_interval
+        self.keepalive_interval = keepalive_interval
+        self.readings_interval = readings_interval
+        self.snapshot_every = snapshot_every
+
+        self.disabled = False
+        self.disabled_reason: str | None = None
+        self._hint_logged = False
+        self._registered = False
+
+        self._babies: dict[str, nanit.Baby] = {}
+        self._babies_by_child: dict[str, nanit.Baby] = {}
+        self._last_snapshot_at: dict[str, datetime] = {}
+        self._last_night_vision: dict[str, bool | None] = {}
+
+        self._upstreams: dict[str, _Upstream] = {}
+        self._session_to_baby: dict[str, str] = {}
+        self._in_flight_sessions: set[str] = set()
+        self._handled_sessions: set[str] = set()
+        self._baby_locks: dict[str, asyncio.Lock] = {}
+        self._streaming_event = asyncio.Event()
+
+    @property
+    def video_capable(self) -> bool:
+        if self.snapshot_only:
+            return False
+        if os.environ.get("NANIT_VIDEO", "1") == "0":
+            return False
+        if os.environ.get("VERCEL"):
+            return False
+        return self._has_custom_webrtc or HAS_WEBRTC
+
+    @property
+    def has_active_streams(self) -> bool:
+        return bool(self._upstreams)
+
+    @property
+    def active_session_ids(self) -> set[str]:
+        return set(self._session_to_baby.keys())
+
+    def _lock_for(self, baby_uid: str) -> asyncio.Lock:
+        lock = self._baby_locks.get(baby_uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._baby_locks[baby_uid] = lock
+        return lock
+
+    def _mapped_pairs(self) -> list[tuple[nanit.Baby, str]]:
+        pairs: list[tuple[nanit.Baby, str]] = []
+        for baby in self._babies.values():
+            child_id = self.children.get(baby.uid) or self.children.get("*")
+            if child_id:
+                pairs.append((baby, child_id))
+        return pairs
+
+    def set_babies(self, babies: list[nanit.Baby]) -> None:
+        self._babies = {b.uid: b for b in babies if b.uid}
+        self._babies_by_child = {}
+        for baby, child_id in self._mapped_pairs():
+            self._babies_by_child[child_id] = baby
+
+    def _handle_monitor_error(self, exc: Exception, action: str) -> bool:
+        """Handle Miara /monitors* errors. Returns True if monitors were permanently disabled for this run."""
+        unavailable, reason = is_monitors_unavailable(exc)
+        if unavailable:
+            self.disabled = True
+            self.disabled_reason = reason
+            if not self._hint_logged:
+                self._hint_logged = True
+                if reason == "scope":
+                    self.out(
+                        "Live monitor disabled: Miara token doesn't have write:monitors scope. "
+                        "Run ./install.sh to reconnect for live video & snapshots. "
+                        "Sleep and room syncing continue normally."
+                    )
+                else:
+                    self.out(
+                        "Live monitor disabled: this Miara server doesn't support /monitors yet. "
+                        "Sleep and room syncing continue normally."
+                    )
+            return True
+        self.out(f"Monitor {action} failed: {exc}")
+        return False
+
+    def _monitor_label(self, baby: nanit.Baby, total: int) -> str:
+        override = os.environ.get("NANIT_MONITOR_LABEL", "").strip()
+        if override:
+            return override
+        if total > 1 and baby.name:
+            return baby.name.strip()
+        return "Nursery"
+
+    # -- registration & snapshots ------------------------------------------------------------
+
+    async def register_all(self, *, status: str = "online") -> bool:
+        """Register each mapped baby's monitor with Miara (`POST /monitors`)."""
+        if self.disabled:
+            return False
+        pairs = self._mapped_pairs()
+        if not pairs:
+            return False
+        use_video = self.video_capable
+        capabilities = ["video", "audio", "snapshot"] if use_video else ["snapshot"]
+        transport = "webrtc_signaled" if use_video else "snapshot_only"
+        ok = False
+        for baby, child_id in pairs:
+            if self.disabled:
+                return False
+            body: dict[str, Any] = {
+                "child_id": child_id,
+                "label": self._monitor_label(baby, len(pairs)),
+                "capabilities": capabilities,
+                "transport": transport,
+                "status": status,
+            }
+            nv = self.nanit.night_vision(baby)
+            if nv is not None:
+                body["night_vision"] = nv
+                self._last_night_vision[baby.uid] = nv
+            key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
+            try:
+                await asyncio.to_thread(self.client.request, "POST", "/monitors", body, key)
+                ok = True
+            except Exception as exc:
+                if self._handle_monitor_error(exc, "registration"):
+                    return False
+        if ok:
+            self._registered = True
+        return ok
+
+    async def upload_snapshot(
+        self,
+        baby: nanit.Baby,
+        child_id: str,
+        *,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> bool:
+        """Fetch a still snapshot from Nanit and upload via `POST /monitors:snapshot`."""
+        if self.disabled:
+            return False
+        now = now or datetime.now(timezone.utc)
+        last = self._last_snapshot_at.get(baby.uid) or _parse_iso(self.state.get("snapshot_at", {}).get(baby.uid))
+        if not force and last is not None and now - last < self.snapshot_every:
+            return False
+        data = await self.nanit.snapshot(baby)
+        if not data:
+            return False
+        body = {
+            "child_id": child_id,
+            "content_type": detect_image_content_type(data),
+            "data_base64": base64.b64encode(data).decode("ascii"),
+        }
+        key = f"nanit-snapshot-{child_id}-{uuid.uuid4().hex[:12]}"
+        try:
+            await asyncio.to_thread(self.client.request, "POST", "/monitors:snapshot", body, key)
+        except Exception as exc:
+            self._handle_monitor_error(exc, "snapshot upload")
+            return False
+        self._last_snapshot_at[baby.uid] = now
+        self.state.setdefault("snapshot_at", {})[baby.uid] = _iso(now)
+        return True
+
+    async def upload_snapshots(self, *, force: bool = False, now: datetime | None = None) -> int:
+        """Upload snapshots for all mapped babies. Returns how many were uploaded."""
+        if self.disabled:
+            return 0
+        now = now or datetime.now(timezone.utc)
+        uploaded = 0
+        for baby, child_id in self._mapped_pairs():
+            if self.disabled:
+                break
+            if await self.upload_snapshot(baby, child_id, force=force, now=now):
+                uploaded += 1
+        return uploaded
+
+    async def push_room_reading(
+        self,
+        baby: nanit.Baby,
+        child_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """Read current temperature/humidity from Nanit and push to `/observations:batch`."""
+        now = now or datetime.now(timezone.utc)
+        celsius, humidity = await self.nanit.room(baby)
+        readings: list[dict[str, Any]] = []
+        minute = _iso_minute(now)
+        if celsius is not None:
+            readings.append({
+                "metric": "room_temp_c",
+                "child_id": child_id,
+                "started_at": minute,
+                "value": round(float(celsius), 1),
+            })
+        if humidity is not None:
+            readings.append({
+                "metric": "humidity",
+                "child_id": child_id,
+                "started_at": minute,
+                "value": round(float(humidity)),
+            })
+        if not readings:
+            return False
+        key = f"nanit-room-{child_id}-{uuid.uuid4().hex[:12]}"
+        try:
+            await asyncio.to_thread(
+                self.client.request, "POST", "/observations:batch", {"readings": readings}, key
+            )
+            self.state.setdefault("room_at", {})[baby.uid] = _iso(now)
+        except Exception as exc:
+            self.out(f"Monitor room reading failed: {exc}")
+            return False
+
+        # If night vision state changed since last registration, update monitor metadata.
+        nv = self.nanit.night_vision(baby)
+        if not self.disabled and nv is not None and nv != self._last_night_vision.get(baby.uid):
+            self._last_night_vision[baby.uid] = nv
+            await self.register_all()
+        return True
+
+    async def push_room_readings(self, *, now: datetime | None = None) -> int:
+        """Push fresh room readings for all mapped babies."""
+        now = now or datetime.now(timezone.utc)
+        pushed = 0
+        for baby, child_id in self._mapped_pairs():
+            if await self.push_room_reading(baby, child_id, now=now):
+                pushed += 1
+        return pushed
+
+    # -- WebRTC session lifecycle ------------------------------------------------------------
+
+    async def _post_answer(
+        self,
+        session_id: str,
+        state: str,
+        *,
+        answer_sdp: str | None = None,
+        error_code: str | None = None,
+    ) -> bool:
+        body: dict[str, Any] = {"session_id": session_id, "state": state}
+        if answer_sdp is not None:
+            body["answer_sdp"] = answer_sdp
+        if error_code is not None:
+            body["error_code"] = error_code
+        key = f"nanit-answer-{session_id}-{state}"
+        try:
+            await asyncio.to_thread(self.client.request, "POST", "/monitors:answer", body, key)
+            return True
+        except Exception as exc:
+            self._handle_monitor_error(exc, "answer")
+            return False
+
+    async def _wait_for_ice_gathering(self, pc: Any, done: asyncio.Event) -> None:
+        if getattr(pc, "iceGatheringState", "complete") == "complete":
+            return
+        try:
+            await asyncio.wait_for(done.wait(), timeout=self.ice_gather_timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _open_player(self, rtmps_url: str) -> Any:
+        if self._player_in_thread:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._player_factory, rtmps_url, format="flv", options=dict(PLAYER_OPTIONS)),
+                timeout=PLAYER_OPEN_TIMEOUT,
+            )
+        res = self._player_factory(rtmps_url, format="flv", options=dict(PLAYER_OPTIONS))
+        if asyncio.iscoroutine(res):
+            return await asyncio.wait_for(res, timeout=PLAYER_OPEN_TIMEOUT)
+        return res
+
+    async def _keepalive_loop(self, baby_uid: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.keepalive_interval)
+                upstream = self._upstreams.get(baby_uid)
+                if upstream is None or not upstream.sessions:
+                    return
+                try:
+                    # Best-effort keepalive: reconnect_on_failure=False avoids resetting the WS,
+                    # and 403 STREAM_LIMIT_STATUS on an already-active push is expected & benign.
+                    await self.nanit.start_stream(
+                        upstream.baby,
+                        rtmps_url=upstream.rtmps_url,
+                        reconnect_on_failure=False,
+                    )
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            return
+
+    async def _readings_loop(self, baby_uid: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.readings_interval)
+                upstream = self._upstreams.get(baby_uid)
+                if upstream is None or not upstream.sessions:
+                    return
+                try:
+                    await self.push_room_reading(upstream.baby, upstream.child_id)
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            return
+
+    async def _handle_requested_session(self, session: dict, ice_servers: list[dict]) -> None:
+        sid = session.get("id")
+        child_id = session.get("child_id")
+        offer_sdp = session.get("offer_sdp")
+        if not sid or not child_id or not offer_sdp:
+            return
+        if sid in self._session_to_baby or sid in self._in_flight_sessions or sid in self._handled_sessions:
+            return
+        baby = self._babies_by_child.get(child_id)
+        if baby is None:
+            return
+        if not self.video_capable:
+            self._handled_sessions.add(sid)
+            await self._post_answer(sid, "offline", error_code="offline")
+            return
+
+        self._in_flight_sessions.add(sid)
+        try:
+            async with self._lock_for(baby.uid):
+                if sid in self._session_to_baby or sid in self._handled_sessions:
+                    return
+
+                upstream = self._upstreams.get(baby.uid)
+                if upstream is None:
+                    rtmps_url, status = await self.nanit.start_stream(baby)
+                    if status == nanit.STREAM_LIMIT_STATUS:
+                        self._handled_sessions.add(sid)
+                        await self._post_answer(sid, "busy", error_code="stream_limit")
+                        return
+                    if not rtmps_url or (status is not None and status != 200):
+                        self._handled_sessions.add(sid)
+                        if status in (404, 503):
+                            await self._post_answer(sid, "offline", error_code="camera_off")
+                        elif not rtmps_url:
+                            await self._post_answer(sid, "offline", error_code="offline")
+                        else:
+                            await self._post_answer(sid, "failed", error_code="failed")
+                        return
+
+                    try:
+                        player = await self._open_player(rtmps_url)
+                    except Exception as exc:
+                        self.out(f"Monitor couldn't open Nanit stream: {exc}")
+                        await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
+                        self._handled_sessions.add(sid)
+                        await self._post_answer(sid, "failed", error_code="failed")
+                        return
+
+                    relay = self._relay_factory()
+                    upstream = _Upstream(
+                        baby=baby,
+                        child_id=child_id,
+                        rtmps_url=rtmps_url,
+                        player=player,
+                        relay=relay,
+                    )
+                    self._upstreams[baby.uid] = upstream
+                    self._streaming_event.set()
+                    upstream.keepalive_task = asyncio.create_task(self._keepalive_loop(baby.uid))
+                    upstream.readings_task = asyncio.create_task(self._readings_loop(baby.uid))
+
+                pc = self._pc_factory(ice_servers)
+                upstream.sessions[sid] = pc
+                self._session_to_baby[sid] = baby.uid
+
+                ice_done = asyncio.Event()
+
+                def _on_ice_gathering() -> None:
+                    if getattr(pc, "iceGatheringState", None) == "complete":
+                        ice_done.set()
+
+                def _on_state_change() -> None:
+                    conn = getattr(pc, "connectionState", None)
+                    ice = getattr(pc, "iceConnectionState", None)
+                    if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
+                        asyncio.ensure_future(self.close_session(sid))
+
+                if hasattr(pc, "on"):
+                    pc.on("icegatheringstatechange", _on_ice_gathering)
+                    pc.on("connectionstatechange", _on_state_change)
+                    pc.on("iceconnectionstatechange", _on_state_change)
+
+                try:
+                    video_track = getattr(upstream.player, "video", None)
+                    audio_track = getattr(upstream.player, "audio", None)
+                    if video_track is not None:
+                        pc.addTrack(upstream.relay.subscribe(video_track))
+                    if audio_track is not None:
+                        pc.addTrack(upstream.relay.subscribe(audio_track))
+
+                    offer = self._sdp_factory(offer_sdp, "offer")
+                    await pc.setRemoteDescription(offer)
+                    answer = await pc.createAnswer()
+                    await pc.setLocalDescription(answer)
+                    await self._wait_for_ice_gathering(pc, ice_done)
+
+                    local_desc = getattr(pc, "localDescription", None) or answer
+                    answer_sdp = getattr(local_desc, "sdp", None)
+                    if not answer_sdp:
+                        raise RuntimeError("Missing local SDP answer")
+
+                    self._handled_sessions.add(sid)
+                    posted = await self._post_answer(sid, "answered", answer_sdp=answer_sdp)
+                    if not posted:
+                        raise RuntimeError("Failed to post answer")
+                except Exception as exc:
+                    self.out(f"Monitor WebRTC setup failed for session {sid}: {exc}")
+                    # Release lock before calling close_session (which acquires it)
+                    failed_cleanup = True
+                else:
+                    failed_cleanup = False
+
+            if failed_cleanup:
+                await self.close_session(sid)
+                if sid not in self._handled_sessions:
+                    self._handled_sessions.add(sid)
+                    await self._post_answer(sid, "failed", error_code="failed")
+        finally:
+            self._in_flight_sessions.discard(sid)
+
+    async def _teardown_upstream(self, baby_uid: str, upstream: _Upstream) -> None:
+        """Stop background tasks, close MediaPlayer, and tell Nanit to stop streaming."""
+        self._upstreams.pop(baby_uid, None)
+        if not self._upstreams:
+            self._streaming_event.clear()
+
+        for task in (upstream.keepalive_task, upstream.readings_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+
+        _stop_player(upstream.player)
+        try:
+            await self.nanit.stop_stream(upstream.baby, rtmps_url=upstream.rtmps_url)
+        except Exception:
+            pass
+
+    async def close_session(self, session_id: str) -> None:
+        """Close one viewer peer connection; stop Nanit immediately if it was the last viewer."""
+        baby_uid = self._session_to_baby.pop(session_id, None)
+        if baby_uid is None:
+            return
+        async with self._lock_for(baby_uid):
+            upstream = self._upstreams.get(baby_uid)
+            if upstream is None:
+                return
+            pc = upstream.sessions.pop(session_id, None)
+            if pc is not None:
+                try:
+                    await pc.close()
+                except Exception:
+                    pass
+            if not upstream.sessions:
+                await self._teardown_upstream(baby_uid, upstream)
+
+    async def reconcile_sessions(self) -> None:
+        """Fetch active sessions from Miara, drop ended ones, and answer new requested ones."""
+        if self.disabled:
+            return
+        try:
+            res = await asyncio.to_thread(self.client.request, "GET", "/monitors:sessions")
+        except Exception as exc:
+            self._handle_monitor_error(exc, "sessions check")
+            return
+
+        sessions = res.get("sessions") or []
+        ice_servers = res.get("ice_servers") or []
+
+        all_server_ids = {s.get("id") for s in sessions if s.get("id")}
+        active_server_ids = {
+            s.get("id")
+            for s in sessions
+            if s.get("id") and s.get("state") in ACTIVE_SERVER_STATES
+        }
+
+        # Close any local session that the server no longer considers active.
+        stale = [sid for sid in list(self._session_to_baby.keys()) if sid not in active_server_ids]
+        for sid in stale:
+            await self.close_session(sid)
+
+        # Keep handled set bounded to IDs still reported by server.
+        self._handled_sessions &= all_server_ids
+
+        # Start/answer any newly requested sessions.
+        for session in sessions:
+            if session.get("state") == "requested" and session.get("offer_sdp"):
+                await self._handle_requested_session(session, ice_servers)
+
+    async def reconcile_loop(self) -> None:
+        """Periodically reconcile active sessions every `reconcile_interval`s while streaming."""
+        try:
+            while True:
+                await self._streaming_event.wait()
+                await asyncio.sleep(self.reconcile_interval)
+                if not self.has_active_streams:
+                    continue
+                await self.reconcile_sessions()
+        except asyncio.CancelledError:
+            return
+
+    async def close_all(self) -> None:
+        """Cleanly close all viewer peer connections and stop all active Nanit streams."""
+        for sid in list(self._session_to_baby.keys()):
+            await self.close_session(sid)
+        for baby_uid in list(self._upstreams.keys()):
+            async with self._lock_for(baby_uid):
+                upstream = self._upstreams.get(baby_uid)
+                if upstream is not None:
+                    for pc in list(upstream.sessions.values()):
+                        try:
+                            await pc.close()
+                        except Exception:
+                            pass
+                    upstream.sessions.clear()
+                    await self._teardown_upstream(baby_uid, upstream)

@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import nanit
+import streamer
 
 HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
@@ -98,7 +99,8 @@ async def fetch_async(n: nanit.Nanit, state: dict, now: datetime) -> list[dict]:
         last_room = state.get("room_at", {}).get(baby.uid)
         if last_room is None or now - parse_time(last_room) >= ROOM_EVERY - timedelta(seconds=5):
             room = await n.room(baby)
-        out.append({"type": "baby", "uid": baby.uid, "feed": feed, "calendar": calendar,
+        out.append({"type": "baby", "uid": baby.uid, "name": baby.name, "camera_uid": baby.camera_uid,
+                    "feed": feed, "calendar": calendar,
                     "room": {"celsius": room[0], "humidity": room[1]}, "at": iso(now)})
     return out
 
@@ -423,7 +425,8 @@ def map(items: list[dict], state: dict | None = None, children: dict | None = No
             readings.append({"metric": "humidity", "child_id": child, "started_at": minute, "value": round(float(room["humidity"]))})
         if room.get("celsius") is not None or room.get("humidity") is not None:
             state.setdefault("room_at", {})[uid] = it["at"]
-    prune_known(state, LOOKBACK * 3)
+    latest = max((parse_time(it["at"]) for it in items if it.get("type") == "baby" and it.get("at")), default=None)
+    prune_known(state, LOOKBACK * 3, now=latest)
     return entries, readings
 
 
@@ -855,8 +858,17 @@ def resolve_children(client: Client | None, sandbox: bool, cli_child: str | None
     return children
 
 
+def _babies_from_items(items: list[dict]) -> list[nanit.Baby]:
+    return [
+        nanit.Baby(uid=it["uid"], name=it.get("name") or "", camera_uid=it.get("camera_uid") or "")
+        for it in items
+        if it.get("type") == "baby" and it.get("uid")
+    ]
+
+
 async def sync_once(n, client: Client | None, state: dict, children: dict, now: datetime, dry_run: bool = False,
-                    quiet: bool = False) -> dict | None:
+                    quiet: bool = False, sync_monitors: bool = False,
+                    monitor: streamer.MonitorStreamer | None = None) -> dict | None:
     items = await fetch_async(n, state, now)
     if dry_run and not children:
         children = {"*": "MIARA_CHILDREN-not-set"}  # so a dry run still shows what it would send
@@ -887,14 +899,30 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
         elif not quiet:
             print("Nothing new to send.")
     state["last_sync"] = iso(now)
+
+    babies = _babies_from_items(items)
+    if monitor is not None:
+        monitor.set_babies(babies)
+        if not monitor._registered:
+            await monitor.register_all()
+        await monitor.upload_snapshots(force=False, now=now)
+    elif sync_monitors and client is not None and babies:
+        one_shot = streamer.MonitorStreamer(
+            n, client, children, state=state, snapshot_only=True,
+            out=lambda s: print((f"{stamp()} " if quiet else "") + s, file=sys.stderr),
+        )
+        one_shot.set_babies(babies)
+        await one_shot.register_all()
+        await one_shot.upload_snapshots(force=False, now=now)
     return summary
 
 
 async def wait_for_next(client: Client, seconds: float, state: dict) -> str:
-    """Wait `seconds`, or less if Miara says someone wants fresh data (the app opened, a pull to refresh).
+    """Wait `seconds`, or less if Miara says someone wants fresh data or live monitor action.
 
-    Miara holds GET /wait open for up to 25 seconds and answers early with {"woken": true}.
-    An older Miara without /wait gets a plain sleep.
+    Miara holds GET /wait open for up to 25 seconds and answers early with
+    {"woken": true, "reason": "app_opened" | "monitor_watch" | "monitor_stop" | "monitor_snapshot"}.
+    An older Miara without `reason` returns "woken"; one without /wait gets a plain sleep.
     """
     deadline = time.monotonic() + seconds
     while (left := deadline - time.monotonic()) > 1:
@@ -910,7 +938,7 @@ async def wait_for_next(client: Client, seconds: float, state: dict) -> str:
             await asyncio.sleep(min(left, 30))
             continue
         if res.get("woken"):
-            return "woken"
+            return str(res.get("reason") or "woken")
     return "timeout"
 
 
@@ -922,30 +950,91 @@ def next_interval(state: dict, now: datetime) -> int:
     return WATCH_QUIET
 
 
-async def watch(n, client: Client, state: dict, state_path: Path, children: dict) -> int:
+async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datetime) -> bool:
+    """React to a wake reason from GET /wait. Returns True if a full sleep/room sync should run now."""
+    if why == "monitor_watch":
+        print(f"{stamp()} Miara asked to watch live monitor.")
+        if not monitor._babies:
+            try:
+                monitor.set_babies(await n.babies())
+            except Exception:
+                pass
+        await asyncio.gather(
+            monitor.reconcile_sessions(),
+            monitor.upload_snapshots(force=True, now=now),
+            monitor.push_room_readings(now=now),
+            return_exceptions=True,
+        )
+        return False
+    if why == "monitor_stop":
+        print(f"{stamp()} Miara asked to stop live monitor.")
+        await monitor.reconcile_sessions()
+        return False
+    if why == "monitor_snapshot":
+        print(f"{stamp()} Miara asked for a fresh snapshot.")
+        if not monitor._babies:
+            try:
+                monitor.set_babies(await n.babies())
+            except Exception:
+                pass
+        await asyncio.gather(
+            monitor.upload_snapshots(force=True, now=now),
+            monitor.push_room_readings(now=now),
+            return_exceptions=True,
+        )
+        return False
+    if why in ("app_opened", "woken"):
+        print(f"{stamp()} Miara asked for fresh data.")
+        return True
+    return True
+
+
+async def watch(n, client: Client, state: dict, state_path: Path, children: dict,
+                monitor: streamer.MonitorStreamer | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # a line at a time, so launchd's log keeps up
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(line_buffering=True)
-    print(f"{stamp()} Watching Nanit. Every {WATCH_ASLEEP}s while asleep or settling, {WATCH_ACTIVE}s after activity, "
-          f"{WATCH_QUIET}s when quiet, and right away when Miara asks. Ctrl-C to stop.")
+    monitor = monitor or streamer.MonitorStreamer(
+        n, client, children, state=state,
+        out=lambda s: print(f"{stamp()} {s}", file=sys.stderr),
+    )
+    mode_note = "live video + snapshots" if monitor.video_capable else "snapshots only"
+    print(f"{stamp()} Watching Nanit ({mode_note}). Every {WATCH_ASLEEP}s while asleep or settling, "
+          f"{WATCH_ACTIVE}s after activity, {WATCH_QUIET}s when quiet, and right away when Miara asks. Ctrl-C to stop.")
     backoff = 0
-    while True:
-        now = datetime.now(timezone.utc)
+    next_sync_at = 0.0
+    startup_reconciled = False
+    reconcile_task = asyncio.create_task(monitor.reconcile_loop())
+    try:
+        while True:
+            now = datetime.now(timezone.utc)
+            if time.monotonic() >= next_sync_at:
+                try:
+                    await sync_once(n, client, state, children, now, quiet=True, monitor=monitor)
+                    save_state(state_path, state)
+                    backoff = 0
+                    next_sync_at = time.monotonic() + next_interval(state, now)
+                    if not startup_reconciled:
+                        startup_reconciled = True
+                        await monitor.reconcile_sessions()
+                except DailyLimit as exc:
+                    print(f"{stamp()} Stopped for now: {exc}", file=sys.stderr)
+                    next_sync_at = time.monotonic() + 3600
+                except (BridgeError, nanit.NanitError) as exc:
+                    backoff = min(max(backoff * 2, 60), WATCH_MAX_BACKOFF)
+                    print(f"{stamp()} {exc} Trying again in {backoff // 60 or 1} min.", file=sys.stderr)
+                    next_sync_at = time.monotonic() + backoff
+            wait = max(1.0, next_sync_at - time.monotonic())
+            why = await wait_for_next(client, wait, state)
+            if await handle_wake(why, n, monitor, datetime.now(timezone.utc)):
+                next_sync_at = 0.0
+    finally:
+        reconcile_task.cancel()
         try:
-            await sync_once(n, client, state, children, now, quiet=True)
-            save_state(state_path, state)
-            backoff = 0
-            wait = next_interval(state, now)
-        except DailyLimit as exc:
-            print(f"{stamp()} Stopped for now: {exc}", file=sys.stderr)
-            wait = 3600
-        except (BridgeError, nanit.NanitError) as exc:
-            backoff = min(max(backoff * 2, 60), WATCH_MAX_BACKOFF)
-            print(f"{stamp()} {exc} Trying again in {backoff // 60 or 1} min.", file=sys.stderr)
-            wait = backoff
-        why = await wait_for_next(client, wait, state)
-        if why == "woken":
-            print(f"{stamp()} Miara asked for fresh data.")
+            await reconcile_task
+        except asyncio.CancelledError:
+            pass
+        await monitor.close_all()
 
 
 def match_children(babies: list, kids: list[dict]) -> dict:
@@ -1088,7 +1177,7 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
                 raise BridgeError("The bridge doesn't know which Miara child to write to. Run: ./install.sh")
             if args.command == "watch":
                 return await watch(n, client, state, state_path, children)
-            await sync_once(n, client, state, children, now or datetime.now(timezone.utc))
+            await sync_once(n, client, state, children, now or datetime.now(timezone.utc), sync_monitors=not args.sandbox)
             save_state(state_path, state)
             return 0
 

@@ -280,6 +280,12 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(len(http.calls), 2)
         self.assertIn("/wait?timeout=25", http.calls[0]["url"])
 
+    def test_wait_returns_specific_wake_reasons(self):
+        for reason in ("app_opened", "monitor_watch", "monitor_stop", "monitor_snapshot"):
+            http = FakeHttp(Resp(200, {"woken": True, "reason": reason}))
+            out = bridge.asyncio.run(bridge.wait_for_next(client(http), 60, {}))
+            self.assertEqual(out, reason)
+
     def test_wait_falls_back_to_sleeping_on_an_older_miara(self):
         http = FakeHttp(Resp(404, {"error": {"code": "not_found", "message": "No such endpoint."}}))
         state = {}

@@ -74,10 +74,35 @@ class GuideTests(unittest.TestCase):
         with mock.patch.object(guide.link, "has_browser", return_value=False):
             token, kids = guide.connect_miara(io, self.env, http=http)
         self.assertEqual(token, tok)
-        self.assertEqual(http.calls[0]["body"], {"name": "Nanit bridge", "scopes": ["write:events", "write:observations"]})
+        self.assertEqual(
+            http.calls[0]["body"],
+            {"name": "Nanit bridge", "scopes": ["write:events", "write:observations", "write:monitors"]},
+        )
         self.assertIn("  Code: WDJB-MJHT", io.text())
         self.assertIn(f"MIARA_TOKEN={tok}", self.env.read_text())
         self.assertIn("Connected. It can write to", io.text())
+
+    def test_connect_falls_back_when_server_rejects_write_monitors(self):
+        tok = "miara_pat_" + "cd" * 20
+        http = FakeHttp(
+            Resp(400, {"error": {"code": "invalid_scope", "message": "Unknown scope write:monitors"}}),
+            Resp(200, {"token": tok, "code": "ABCD-EFGH", "url": "https://getmiara.com/link?code=ABCD-EFGH",
+                       "expires_in": 600, "interval": 3}),
+            Resp(200, {"status": "approved"}),
+            Resp(200, {"children": KIDS}),
+        )
+        io = Script()
+        with mock.patch.object(guide.link, "has_browser", return_value=False):
+            token, kids = guide.connect_miara(io, self.env, http=http)
+        self.assertEqual(token, tok)
+        self.assertEqual(
+            http.calls[0]["body"]["scopes"],
+            ["write:events", "write:observations", "write:monitors"],
+        )
+        self.assertEqual(
+            http.calls[1]["body"]["scopes"],
+            ["write:events", "write:observations"],
+        )
 
     def test_miara_token_is_checked_then_saved(self):
         def no_link(io, http):
