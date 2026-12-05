@@ -207,7 +207,9 @@ class StreamerTests(unittest.TestCase):
         keepalive_interval: float = 60.0,
         readings_interval: float = 60.0,
         reconcile_interval: float = 10.0,
+        idle_stop_grace: float = streamer.IDLE_STOP_GRACE,
         inject_webrtc: bool = True,
+        frame_grabber=None,
     ):
         pcs: list[FakePeerConnection] = []
         players: list[FakePlayer] = []
@@ -238,6 +240,8 @@ class StreamerTests(unittest.TestCase):
                 relay_factory=make_relay,
                 sdp_factory=FakeSDP,
             )
+        if frame_grabber is not None:
+            kw["frame_grabber"] = frame_grabber
         ms = streamer.MonitorStreamer(
             n,
             make_client(http),
@@ -248,6 +252,7 @@ class StreamerTests(unittest.TestCase):
             keepalive_interval=keepalive_interval,
             readings_interval=readings_interval,
             reconcile_interval=reconcile_interval,
+            idle_stop_grace=idle_stop_grace,
             **kw,
         )
         ms.set_babies([BABY])
@@ -361,6 +366,9 @@ class StreamerTests(unittest.TestCase):
             self.assertEqual(players[0].options["rtmp_live"], "live")
             self.assertEqual(players[0].options["fflags"], "nobuffer")
             self.assertEqual(players[0].options["flags"], "low_delay")
+            self.assertEqual(players[0].options["probesize"], "131072")
+            self.assertEqual(players[0].options["analyzeduration"], "200000")
+            self.assertEqual(streamer.ICE_GATHER_TIMEOUT, 1.0)
             self.assertEqual(len(pcs), 1)
             self.assertEqual(pcs[0].ice_servers, ICE_SERVERS)
             self.assertEqual(len(pcs[0].tracks), 2)  # video + audio
@@ -411,7 +419,7 @@ class StreamerTests(unittest.TestCase):
 
         http = RouterHttp(handler)
         backend = FakeNanitBackend()
-        ms, _, pcs, players, relays, _ = self._make_streamer(backend, http)
+        ms, _, pcs, players, relays, _ = self._make_streamer(backend, http, idle_stop_grace=0.0)
 
         async def run():
             # Two parents request simultaneously: ONE upstream Nanit stream + ONE MediaPlayer + ONE MediaRelay
@@ -456,7 +464,7 @@ class StreamerTests(unittest.TestCase):
 
         http = RouterHttp(handler)
         backend = FakeNanitBackend()
-        ms, _, pcs, players, _, _ = self._make_streamer(backend, http)
+        ms, _, pcs, players, _, _ = self._make_streamer(backend, http, idle_stop_grace=0.0)
 
         async def run():
             await ms.reconcile_sessions()
@@ -543,24 +551,26 @@ class StreamerTests(unittest.TestCase):
 
         http = RouterHttp(handler)
         backend = FakeNanitBackend()
-        ms, n, pcs, _, _, _ = self._make_streamer(backend, http)
+        ms, n, pcs, _, _, _ = self._make_streamer(backend, http, idle_stop_grace=0.0)
 
         async def run():
-            # monitor_watch: starts stream + uploads snapshot + pushes room reading, doesn't force full sleep sync
+            # monitor_watch: answers session immediately, kicks room reading in background,
+            # and does NOT upload snapshots (avoids RTMPS lock contention).
             need_sync = await bridge.handle_wake("monitor_watch", n, ms, T0)
             self.assertFalse(need_sync)
             self.assertTrue(ms.has_active_streams)
             self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
-            self.assertEqual(len(http.calls_for("/monitors:snapshot")), 1)
+            self.assertEqual(len(http.calls_for("/monitors:snapshot")), 0)
+            await asyncio.sleep(0.02)
             self.assertEqual(len(http.calls_for("/observations:batch")), 1)
 
             # monitor_snapshot: uploads snapshot + room reading immediately
             need_sync = await bridge.handle_wake("monitor_snapshot", n, ms, T0 + timedelta(seconds=5))
             self.assertFalse(need_sync)
-            self.assertEqual(len(http.calls_for("/monitors:snapshot")), 2)
+            self.assertEqual(len(http.calls_for("/monitors:snapshot")), 1)
             self.assertEqual(len(http.calls_for("/observations:batch")), 2)
 
-            # monitor_stop: reconciles sessions & stops Nanit immediately
+            # monitor_stop: reconciles sessions & stops Nanit immediately (idle_stop_grace=0.0)
             sessions.clear()
             need_sync = await bridge.handle_wake("monitor_stop", n, ms, T0 + timedelta(seconds=10))
             self.assertFalse(need_sync)
@@ -641,7 +651,9 @@ class StreamerTests(unittest.TestCase):
 
         http = RouterHttp(handler)
         backend = FakeNanitBackend()
-        ms, _, pcs, _, _, _ = self._make_streamer(backend, http, reconcile_interval=0.02)
+        ms, _, pcs, _, _, _ = self._make_streamer(
+            backend, http, reconcile_interval=0.02, idle_stop_grace=0.0
+        )
 
         async def run():
             loop_task = asyncio.create_task(ms.reconcile_loop())
@@ -662,6 +674,265 @@ class StreamerTests(unittest.TestCase):
                     pass
 
         asyncio.run(run())
+
+    def test_warm_upstream_reused_within_idle_grace(self):
+        current_sessions = [
+            {"id": "s1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, pcs, players, relays, _ = self._make_streamer(
+            backend, http, idle_stop_grace=0.5, keepalive_interval=0.03
+        )
+
+        async def run():
+            # Viewer 1 connects: cold start
+            await ms.reconcile_sessions()
+            cold_starts = [c for c in backend.start_calls if c["reconnect_on_failure"]]
+            self.assertEqual(len(cold_starts), 1)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(len(relays), 1)
+            self.assertEqual(len(pcs), 1)
+
+            # Viewer 1 leaves: PC closes immediately, upstream stays warm during idle grace
+            current_sessions.clear()
+            await ms.reconcile_sessions()
+            self.assertTrue(pcs[0].closed)
+            self.assertEqual(ms.active_session_ids, set())
+            self.assertTrue(ms.has_active_streams)
+            self.assertFalse(players[0].video.stopped)
+            self.assertEqual(backend.stop_calls, [])
+
+            # Keepalive keeps running during warm idle grace
+            await asyncio.sleep(0.05)
+            keepalives = [c for c in backend.start_calls if not c["reconnect_on_failure"]]
+            self.assertGreaterEqual(len(keepalives), 1)
+            self.assertTrue(ms.has_active_streams)
+
+            # Viewer 2 connects within grace: reuses warm MediaPlayer + MediaRelay with NO new cold start!
+            current_sessions[:] = [
+                {"id": "s2", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+            ]
+            await ms.reconcile_sessions()
+            cold_starts = [c for c in backend.start_calls if c["reconnect_on_failure"]]
+            self.assertEqual(len(cold_starts), 1)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(len(relays), 1)
+            self.assertEqual(len(pcs), 2)
+            self.assertEqual(ms.active_session_ids, {"s2"})
+            self.assertEqual(len(http.calls_for("/monitors:answer")), 2)
+            self.assertEqual(backend.stop_calls, [])
+
+            # Shutdown cancels grace and stops immediately
+            await ms.close_all()
+            self.assertFalse(ms.has_active_streams)
+            self.assertTrue(players[0].video.stopped)
+            self.assertEqual(len(backend.stop_calls), 1)
+
+        asyncio.run(run())
+
+    def test_idle_upstream_tears_down_automatically_after_grace_expires(self):
+        current_sessions = [
+            {"id": "s1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, pcs, players, _, _ = self._make_streamer(backend, http, idle_stop_grace=0.06)
+
+        async def run():
+            await ms.reconcile_sessions()
+            self.assertTrue(ms.has_active_streams)
+
+            # Last viewer leaves: PC closes now, upstream waits for grace
+            current_sessions.clear()
+            await ms.reconcile_sessions()
+            self.assertTrue(pcs[0].closed)
+            self.assertEqual(ms.active_session_ids, set())
+            self.assertTrue(ms.has_active_streams)
+            self.assertFalse(players[0].video.stopped)
+            self.assertEqual(backend.stop_calls, [])
+
+            # After idle_stop_grace elapses, player stops and nanit.stop_stream() is called
+            await asyncio.sleep(0.12)
+            self.assertFalse(ms.has_active_streams)
+            self.assertTrue(players[0].video.stopped)
+            self.assertTrue(players[0].audio.stopped)
+            self.assertTrue(players[0].closed)
+            self.assertEqual(len(backend.stop_calls), 1)
+            self.assertEqual(backend.stop_calls[0]["rtmps_url"], backend.stream_url)
+
+        asyncio.run(run())
+
+    def test_monitor_watch_avoids_blocking_snapshot_capture_and_lock_contention(self):
+        sessions = [{"id": "s-nocontend", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        grab_calls: list[str] = []
+
+        def fake_grabber(url: str) -> bytes | None:
+            grab_calls.append(url)
+            return JPEG_BYTES
+
+        http = RouterHttp(handler)
+        # REST /snapshot returns None, forcing stream fallback if upload_snapshots were called
+        backend = FakeNanitBackend(snapshot_bytes=None)
+        ms, n, pcs, players, _, _ = self._make_streamer(
+            backend, http, frame_grabber=fake_grabber
+        )
+
+        async def run():
+            need_sync = await bridge.handle_wake("monitor_watch", n, ms, T0)
+            self.assertFalse(need_sync)
+            self.assertEqual(grab_calls, [])
+            self.assertEqual(http.calls_for("/monitors:snapshot"), [])
+            self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
+            self.assertEqual(len(backend.start_calls), 1)
+            self.assertEqual(backend.stop_calls, [])
+
+            # Even if an explicit snapshot runs while upstream is active, it reuses without stopping!
+            ok = await ms.upload_snapshot(BABY, CHILD, force=True)
+            self.assertTrue(ok)
+            self.assertEqual(len(grab_calls), 1)
+            self.assertEqual(backend.stop_calls, [])
+
+            # If a session is in-flight for this baby, _capture_stream_snapshot skips cleanly
+            ms._in_flight_sessions["s-inflight"] = BABY.uid
+            try:
+                self.assertIsNone(await ms._capture_stream_snapshot(BABY))
+                self.assertEqual(len(grab_calls), 1)
+            finally:
+                ms._in_flight_sessions.pop("s-inflight", None)
+
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_watch_does_not_block_wait_while_sync_once_is_running(self):
+        sessions = [{"id": "s-fast", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}]
+        wait_calls = 0
+        sync_started = asyncio.Event()
+        release_sync = asyncio.Event()
+        sync_runs = 0
+        answered_while_sync_blocked = False
+
+        def handler(method, path, body, headers):
+            nonlocal wait_calls, answered_while_sync_blocked
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(sessions), "ice_servers": ICE_SERVERS})
+            if path == "/monitors:answer":
+                if not release_sync.is_set():
+                    answered_while_sync_blocked = True
+                return Resp(200, {"ok": True})
+            if path.startswith("/wait"):
+                wait_calls += 1
+                if wait_calls == 1:
+                    return Resp(200, {"woken": True, "reason": "app_opened"})
+                if wait_calls == 2:
+                    return Resp(200, {"woken": True, "reason": "monitor_watch"})
+                raise KeyboardInterrupt()
+            return Resp(200, {"results": [], "saved": 0, "received": 0})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, n, pcs, players, _, _ = self._make_streamer(backend, http)
+
+        real_sync_once = bridge.sync_once
+
+        async def slow_sync_once(*args, **kwargs):
+            nonlocal sync_runs
+            sync_runs += 1
+            sync_started.set()
+            await release_sync.wait()
+            return await real_sync_once(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+
+            async def run():
+                with mock.patch.object(bridge, "sync_once", side_effect=slow_sync_once):
+                    with self.assertRaises(KeyboardInterrupt):
+                        await bridge.watch(n, make_client(http), {}, state_path, {BABY.uid: CHILD}, monitor=ms)
+
+            asyncio.run(run())
+
+        # GET /wait handled app_opened + monitor_watch and answered s-fast BEFORE slow_sync_once ever finished!
+        self.assertGreaterEqual(wait_calls, 3)
+        self.assertEqual(sync_runs, 1)
+        self.assertTrue(answered_while_sync_blocked)
+        self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
+        self.assertEqual(len(pcs), 1)
+        self.assertTrue(pcs[0].closed)
+        self.assertFalse(ms.has_active_streams)
+        self.assertEqual(len(backend.stop_calls), 1)
+
+    def test_watch_coalesces_multiple_app_opened_wakes_into_single_followup_sync(self):
+        wait_calls = 0
+        sync_runs = 0
+        first_sync_gate = asyncio.Event()
+        second_sync_done = asyncio.Event()
+        loop_ref: list[asyncio.AbstractEventLoop] = []
+
+        def handler(method, path, body, headers):
+            nonlocal wait_calls
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": [], "ice_servers": ICE_SERVERS})
+            if path.startswith("/wait"):
+                wait_calls += 1
+                if wait_calls in (1, 2):
+                    return Resp(200, {"woken": True, "reason": "app_opened"})
+                if wait_calls == 3:
+                    # Release the first sync, then wait for the coalesced follow-up sync to finish
+                    loop_ref[0].call_soon_threadsafe(first_sync_gate.set)
+                    fut = asyncio.run_coroutine_threadsafe(
+                        asyncio.wait_for(second_sync_done.wait(), timeout=2.0), loop_ref[0]
+                    )
+                    fut.result(timeout=2.5)
+                    raise KeyboardInterrupt()
+                raise KeyboardInterrupt()
+            return Resp(200, {"results": [], "saved": 0, "received": 0})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, n, _, _, _, _ = self._make_streamer(backend, http)
+
+        async def fake_sync_once(*args, **kwargs):
+            nonlocal sync_runs
+            sync_runs += 1
+            if sync_runs == 1:
+                await first_sync_gate.wait()
+            elif sync_runs == 2:
+                second_sync_done.set()
+            return {"sent": 0}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+
+            async def run():
+                loop_ref.append(asyncio.get_running_loop())
+                with mock.patch.object(bridge, "sync_once", side_effect=fake_sync_once):
+                    with self.assertRaises(KeyboardInterrupt):
+                        await bridge.watch(n, make_client(http), {}, state_path, {BABY.uid: CHILD}, monitor=ms)
+
+            asyncio.run(run())
+
+        # Initial sync + 1 coalesced follow-up for the two app_opened wakes that arrived during sync #1
+        self.assertEqual(sync_runs, 2)
 
 
 class NanitCameraWrapperTests(unittest.TestCase):
@@ -725,6 +996,53 @@ class NanitCameraWrapperTests(unittest.TestCase):
 
             await n.stop_stream(BABY, rtmps_url=url)
             self.assertEqual(fake_cam.stopped_urls, [url])
+
+        asyncio.run(run())
+
+    def test_warm_camera_reuses_single_websocket_for_start_stream(self):
+        class FakeCam:
+            def __init__(self):
+                self.start_count = 0
+
+            async def async_start(self):
+                await asyncio.sleep(0.01)
+                self.start_count += 1
+
+            async def async_stop(self):
+                pass
+
+            async def async_get_stream_rtmps_url(self):
+                return "rtmps://media-secured.nanit.com/nanit/b1.tok"
+
+            async def async_start_streaming(self, *, rtmps_url=None, reconnect_on_failure=True):
+                return 200
+
+        fake_cam = FakeCam()
+        created = 0
+
+        class FakeAioClient:
+            def camera(self, uid, baby_uid, prefer_local=False, local_ip=None):
+                nonlocal created
+                created += 1
+                return fake_cam
+
+        n = nanit.Nanit()
+        n._client = FakeAioClient()
+
+        async def run():
+            # Concurrent warm_camera calls share the per-camera lock -> only 1 WS created & started
+            r1, r2 = await asyncio.gather(n.warm_camera(BABY), n.warm_camera(BABY))
+            self.assertTrue(r1)
+            self.assertTrue(r2)
+            self.assertEqual(created, 1)
+            self.assertEqual(fake_cam.start_count, 1)
+
+            # Subsequent start_stream reuses the already-warm camera WebSocket
+            url, status = await n.start_stream(BABY)
+            self.assertEqual(status, 200)
+            self.assertIsNotNone(url)
+            self.assertEqual(created, 1)
+            self.assertEqual(fake_cam.start_count, 1)
 
         asyncio.run(run())
 

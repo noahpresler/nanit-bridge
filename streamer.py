@@ -11,6 +11,7 @@ import base64
 import io
 import os
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -74,15 +75,16 @@ SNAPSHOT_EVERY = timedelta(minutes=5)
 RECONCILE_INTERVAL = 10.0
 KEEPALIVE_INTERVAL = 25.0
 STREAM_READINGS_INTERVAL = 60.0
-ICE_GATHER_TIMEOUT = 4.0
+ICE_GATHER_TIMEOUT = 1.0
 PLAYER_OPEN_TIMEOUT = 15.0
+IDLE_STOP_GRACE = 90.0
 
 PLAYER_OPTIONS: dict[str, str] = {
     "rtmp_live": "live",
     "fflags": "nobuffer",
     "flags": "low_delay",
-    "probesize": "500000",
-    "analyzeduration": "500000",
+    "probesize": "131072",
+    "analyzeduration": "200000",
 }
 
 ACTIVE_SERVER_STATES = frozenset({"requested", "answered", "active", "connected", "connecting"})
@@ -196,6 +198,8 @@ class _Upstream:
     sessions: dict[str, Any] = field(default_factory=dict)
     keepalive_task: asyncio.Task | None = None
     readings_task: asyncio.Task | None = None
+    idle_since: float | None = None
+    stop_task: asyncio.Task | None = None
 
 
 class MonitorStreamer:
@@ -218,6 +222,7 @@ class MonitorStreamer:
         reconcile_interval: float = RECONCILE_INTERVAL,
         keepalive_interval: float = KEEPALIVE_INTERVAL,
         readings_interval: float = STREAM_READINGS_INTERVAL,
+        idle_stop_grace: float = IDLE_STOP_GRACE,
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
         frame_grabber: Callable[[str], bytes | None] | None = None,
@@ -243,6 +248,7 @@ class MonitorStreamer:
         self.reconcile_interval = reconcile_interval
         self.keepalive_interval = keepalive_interval
         self.readings_interval = readings_interval
+        self.idle_stop_grace = max(0.0, float(idle_stop_grace))
         self.snapshot_every = snapshot_every
 
         self.disabled = False
@@ -257,7 +263,7 @@ class MonitorStreamer:
 
         self._upstreams: dict[str, _Upstream] = {}
         self._session_to_baby: dict[str, str] = {}
-        self._in_flight_sessions: set[str] = set()
+        self._in_flight_sessions: dict[str, str] = {}
         self._handled_sessions: set[str] = set()
         self._baby_locks: dict[str, asyncio.Lock] = {}
         self._streaming_event = asyncio.Event()
@@ -280,6 +286,9 @@ class MonitorStreamer:
     def active_session_ids(self) -> set[str]:
         return set(self._session_to_baby.keys())
 
+    def _has_in_flight_for(self, baby_uid: str) -> bool:
+        return baby_uid in self._in_flight_sessions.values()
+
     def _lock_for(self, baby_uid: str) -> asyncio.Lock:
         lock = self._baby_locks.get(baby_uid)
         if lock is None:
@@ -300,6 +309,19 @@ class MonitorStreamer:
         self._babies_by_child = {}
         for baby, child_id in self._mapped_pairs():
             self._babies_by_child[child_id] = baby
+
+    async def warm_cameras(self) -> int:
+        """Pre-connect camera control WebSockets for mapped babies so first live stream connects fast."""
+        if not self.video_capable:
+            return 0
+        pairs = self._mapped_pairs()
+        if not pairs:
+            return 0
+        results = await asyncio.gather(
+            *(self.nanit.warm_camera(baby) for baby, _ in pairs),
+            return_exceptions=True,
+        )
+        return sum(1 for r in results if r is True)
 
     def _handle_monitor_error(self, exc: Exception, action: str) -> bool:
         """Handle Miara /monitors* errors. Returns True if monitors were permanently disabled for this run."""
@@ -406,8 +428,13 @@ class MonitorStreamer:
         return True
 
     async def _capture_stream_snapshot(self, baby: nanit.Baby) -> bytes | None:
-        """Fallback when Nanit's REST /snapshot returns nothing: grab one JPEG frame from RTMPS."""
+        """Fallback when Nanit's REST /snapshot returns nothing: grab one JPEG frame from RTMPS.
+
+        Never contends with or stops an active or in-flight viewer stream.
+        """
         if not baby.camera_uid:
+            return None
+        if self._has_in_flight_for(baby.uid):
             return None
         existing = self._upstreams.get(baby.uid)
         if existing is not None:
@@ -415,7 +442,12 @@ class MonitorStreamer:
                 return await asyncio.to_thread(self._frame_grabber, existing.rtmps_url)
             except Exception:
                 return None
-        async with self._lock_for(baby.uid):
+        lock = self._lock_for(baby.uid)
+        if lock.locked():
+            return None
+        async with lock:
+            if self._has_in_flight_for(baby.uid):
+                return None
             existing = self._upstreams.get(baby.uid)
             if existing is not None:
                 try:
@@ -433,10 +465,11 @@ class MonitorStreamer:
             except Exception:
                 return None
             finally:
-                try:
-                    await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
-                except Exception:
-                    pass
+                if baby.uid not in self._upstreams and not self._has_in_flight_for(baby.uid):
+                    try:
+                        await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
+                    except Exception:
+                        pass
 
     async def upload_snapshots(self, *, force: bool = False, now: datetime | None = None) -> int:
         """Upload snapshots for all mapped babies. Returns how many were uploaded."""
@@ -552,11 +585,12 @@ class MonitorStreamer:
             while True:
                 await asyncio.sleep(self.keepalive_interval)
                 upstream = self._upstreams.get(baby_uid)
-                if upstream is None or not upstream.sessions:
+                if upstream is None:
                     return
                 try:
                     # Best-effort keepalive: reconnect_on_failure=False avoids resetting the WS,
                     # and 403 STREAM_LIMIT_STATUS on an already-active push is expected & benign.
+                    # Runs through idle_stop_grace too so Nanit keeps the warm RTMPS push alive.
                     await self.nanit.start_stream(
                         upstream.baby,
                         rtmps_url=upstream.rtmps_url,
@@ -572,8 +606,10 @@ class MonitorStreamer:
             while True:
                 await asyncio.sleep(self.readings_interval)
                 upstream = self._upstreams.get(baby_uid)
-                if upstream is None or not upstream.sessions:
+                if upstream is None:
                     return
+                if not upstream.sessions:
+                    continue
                 try:
                     await self.push_room_reading(upstream.baby, upstream.child_id)
                 except Exception:
@@ -597,13 +633,27 @@ class MonitorStreamer:
             await self._post_answer(sid, "offline", error_code="offline")
             return
 
-        self._in_flight_sessions.add(sid)
+        self._in_flight_sessions[sid] = baby.uid
         try:
             async with self._lock_for(baby.uid):
                 if sid in self._session_to_baby or sid in self._handled_sessions:
                     return
 
                 upstream = self._upstreams.get(baby.uid)
+                if upstream is not None:
+                    upstream.idle_since = None
+                    if upstream.stop_task is not None and not upstream.stop_task.done():
+                        upstream.stop_task.cancel()
+                        try:
+                            await upstream.stop_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    upstream.stop_task = None
+                    video_track = getattr(upstream.player, "video", None)
+                    if video_track is not None and getattr(video_track, "readyState", "live") == "ended":
+                        await self._teardown_upstream(baby.uid, upstream)
+                        upstream = None
+
                 if upstream is None:
                     rtmps_url, status = await self.nanit.start_stream(baby)
                     if status == nanit.STREAM_LIMIT_STATUS:
@@ -699,7 +749,19 @@ class MonitorStreamer:
                     self._handled_sessions.add(sid)
                     await self._post_answer(sid, "failed", error_code="failed")
         finally:
-            self._in_flight_sessions.discard(sid)
+            self._in_flight_sessions.pop(sid, None)
+
+    async def _delayed_stop_upstream(self, baby_uid: str, upstream: _Upstream) -> None:
+        """Keep upstream warm for `idle_stop_grace` seconds after the last viewer leaves."""
+        try:
+            await asyncio.sleep(self.idle_stop_grace)
+            async with self._lock_for(baby_uid):
+                current = self._upstreams.get(baby_uid)
+                if current is not upstream or current.sessions:
+                    return
+                await self._teardown_upstream(baby_uid, upstream)
+        except asyncio.CancelledError:
+            return
 
     async def _teardown_upstream(self, baby_uid: str, upstream: _Upstream) -> None:
         """Stop background tasks, close MediaPlayer, and tell Nanit to stop streaming."""
@@ -707,8 +769,9 @@ class MonitorStreamer:
         if not self._upstreams:
             self._streaming_event.clear()
 
-        for task in (upstream.keepalive_task, upstream.readings_task):
-            if task is not None and not task.done():
+        current_task = asyncio.current_task()
+        for task in (upstream.stop_task, upstream.keepalive_task, upstream.readings_task):
+            if task is not None and task is not current_task and not task.done():
                 task.cancel()
                 try:
                     await task
@@ -716,6 +779,9 @@ class MonitorStreamer:
                     pass
                 except Exception:
                     pass
+        upstream.stop_task = None
+        upstream.keepalive_task = None
+        upstream.readings_task = None
 
         _stop_player(upstream.player)
         try:
@@ -724,7 +790,7 @@ class MonitorStreamer:
             pass
 
     async def close_session(self, session_id: str) -> None:
-        """Close one viewer peer connection; stop Nanit immediately if it was the last viewer."""
+        """Close one viewer peer connection; keep upstream warm for `idle_stop_grace`s after the last viewer leaves."""
         baby_uid = self._session_to_baby.pop(session_id, None)
         if baby_uid is None:
             return
@@ -739,7 +805,14 @@ class MonitorStreamer:
                 except Exception:
                     pass
             if not upstream.sessions:
-                await self._teardown_upstream(baby_uid, upstream)
+                if self.idle_stop_grace <= 0:
+                    await self._teardown_upstream(baby_uid, upstream)
+                else:
+                    upstream.idle_since = time.monotonic()
+                    if upstream.stop_task is None or upstream.stop_task.done():
+                        upstream.stop_task = asyncio.create_task(
+                            self._delayed_stop_upstream(baby_uid, upstream)
+                        )
 
     async def reconcile_sessions(self) -> None:
         """Fetch active sessions from Miara, drop ended ones, and answer new requested ones."""
@@ -780,24 +853,25 @@ class MonitorStreamer:
             while True:
                 await self._streaming_event.wait()
                 await asyncio.sleep(self.reconcile_interval)
-                if not self.has_active_streams:
+                if not self.active_session_ids:
                     continue
                 await self.reconcile_sessions()
         except asyncio.CancelledError:
             return
 
     async def close_all(self) -> None:
-        """Cleanly close all viewer peer connections and stop all active Nanit streams."""
-        for sid in list(self._session_to_baby.keys()):
-            await self.close_session(sid)
+        """Cleanly close all viewer peer connections and stop all active Nanit streams immediately."""
         for baby_uid in list(self._upstreams.keys()):
             async with self._lock_for(baby_uid):
                 upstream = self._upstreams.get(baby_uid)
-                if upstream is not None:
-                    for pc in list(upstream.sessions.values()):
-                        try:
-                            await pc.close()
-                        except Exception:
-                            pass
-                    upstream.sessions.clear()
-                    await self._teardown_upstream(baby_uid, upstream)
+                if upstream is None:
+                    continue
+                for sid, pc in list(upstream.sessions.items()):
+                    self._session_to_baby.pop(sid, None)
+                    try:
+                        await pc.close()
+                    except Exception:
+                        pass
+                upstream.sessions.clear()
+                await self._teardown_upstream(baby_uid, upstream)
+        self._session_to_baby.clear()
