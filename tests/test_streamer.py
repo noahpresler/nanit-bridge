@@ -2075,6 +2075,89 @@ class CribPresenceTests(unittest.TestCase):
         self.assertIn("crib_state", seen[0])
         self.assertNotIn("crib_state", seen[1])
 
+    def test_snapshot_captures_latest_frame_from_warm_local_upstream_and_drains_audio(self):
+        http = RouterHttp(lambda m, p, b, h: Resp(200, {}))
+        backend = FakeNanitBackend(snapshot_bytes=None)
+        n = nanit.Nanit(rest=backend)
+
+        video_frames_sent = 0
+        audio_frames_sent = 0
+
+        class DrainingTrack:
+            def __init__(self, kind: str):
+                self.kind = kind
+                self.readyState = "live"
+                self.stopped = False
+
+            async def recv(self):
+                nonlocal video_frames_sent, audio_frames_sent
+                await asyncio.sleep(0.005)
+                if self.kind == "video":
+                    video_frames_sent += 1
+                    return f"frame-{video_frames_sent}"
+                audio_frames_sent += 1
+                return f"audio-{audio_frames_sent}"
+
+            def stop(self):
+                self.stopped = True
+                self.readyState = "ended"
+
+        class DualTrackPlayer:
+            def __init__(self, url: str, **kw):
+                self.url = url
+                self.video = DrainingTrack("video")
+                self.audio = DrainingTrack("audio")
+                self._throttle_playback = True
+
+        encoded_inputs: list[object] = []
+
+        def fake_encoder(frame):
+            encoded_inputs.append(frame)
+            return JPEG_BYTES
+
+        grabber_calls: list[str] = []
+
+        ms = streamer.MonitorStreamer(
+            n, make_client(http), {BABY.uid: CHILD}, state={},
+            pc_factory=FakePeerConnection,
+            player_factory=lambda u, **kw: DualTrackPlayer(u, **kw),
+            relay_factory=FakeRelay,
+            sdp_factory=FakeSDP,
+            frame_grabber=lambda u: (grabber_calls.append(u), JPEG_BYTES)[1],
+            frame_encoder=fake_encoder,
+            local_rtmp=True,
+            local_ip_resolver=lambda: "192.168.1.50",
+            local_port_picker=lambda: 19355,
+            local_listen_delay=0.0,
+            idle_stop_grace=60.0,
+        )
+        ms.set_babies([BABY])
+
+        async def run():
+            prewarmed = await ms.prewarm_upstreams()
+            self.assertEqual(prewarmed, 1)
+            upstream = ms._upstreams[BABY.uid]
+            self.assertTrue(upstream.is_local)
+            # Let both video and audio drain tasks pull frames.
+            await asyncio.sleep(0.05)
+            self.assertGreater(video_frames_sent, 0)
+            self.assertGreater(audio_frames_sent, 0)
+            self.assertIsNotNone(upstream.last_video_frame)
+
+            ok = await ms.upload_snapshot(BABY, CHILD, force=True, now=T0)
+            self.assertTrue(ok)
+            self.assertEqual(grabber_calls, [])
+            self.assertEqual(len(encoded_inputs), 1)
+            snaps = http.calls_for("/monitors:snapshot")
+            self.assertEqual(len(snaps), 1)
+            self.assertEqual(snaps[0]["body"]["content_type"], "image/jpeg")
+
+            await ms.close_all()
+            self.assertIsNone(upstream.last_video_frame)
+            self.assertIsNone(upstream.audio_drain_task)
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
