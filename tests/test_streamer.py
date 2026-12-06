@@ -1495,28 +1495,289 @@ class StreamerTests(unittest.TestCase):
         import av
         from aiortc.codecs.h264 import H264Encoder
 
+        self.assertEqual(streamer.H264_KEYINT, 10)
+        self.assertEqual(streamer.H264_MIN_KEYINT, 5)
+
         enc = H264Encoder()
         idr_frames: list[int] = []
-        for idx in range(25):
+        for idx in range(20):
             frame = av.VideoFrame(320, 240, "yuv420p")
             # Vary pixel data slightly so frames are distinct
             plane = bytes([idx * 10 % 256]) * (320 * 240)
             frame.planes[0].update(plane)
             frame.pts = idx
             chunks = list(enc._encode_frame(frame, force_keyframe=False))
-            if idx == 0:
+            if idx < 3:
                 self.assertEqual(frame.pict_type, av.video.frame.PictureType.I)
+            else:
+                self.assertEqual(frame.pict_type, av.video.frame.PictureType.NONE)
             nal_types = {c[0] & 0x1F for c in chunks if c}
             if 5 in nal_types:  # H.264 IDR slice
                 idr_frames.append(idx)
 
         self.assertEqual(enc.codec.gop_size, streamer.H264_KEYINT)
         self.assertEqual(enc.codec.options, {})  # all x264 options cleanly consumed
-        self.assertIn(0, idr_frames)  # immediate IDR on first frame of new viewer PC
-        # Second IDR arrives within <= H264_KEYINT (20) frames (not x264's default 250)
-        later_idrs = [i for i in idr_frames if i > 0]
+        # First 3 frames are forced IDR for rapid initial decode
+        self.assertEqual(idr_frames[:3], [0, 1, 2])
+        # Periodic GOP IDR arrives within <= H264_KEYINT (10) frames after the initial burst
+        later_idrs = [i for i in idr_frames if i >= 3]
         self.assertTrue(later_idrs)
-        self.assertLessEqual(later_idrs[0], streamer.H264_KEYINT)
+        self.assertLessEqual(later_idrs[0] - 2, streamer.H264_KEYINT)
+
+        # reset() resets the initial IDR counter so the next 3 frames are forced IDR again
+        enc.reset()
+        post_reset_idrs: list[int] = []
+        for idx in range(4):
+            frame = av.VideoFrame(320, 240, "yuv420p")
+            frame.planes[0].update(bytes([(idx + 7) * 13 % 256]) * (320 * 240))
+            frame.pts = idx
+            chunks = list(enc._encode_frame(frame, force_keyframe=False))
+            if idx < 3:
+                self.assertEqual(frame.pict_type, av.video.frame.PictureType.I)
+            nal_types = {c[0] & 0x1F for c in chunks if c}
+            if 5 in nal_types:
+                post_reset_idrs.append(idx)
+        self.assertEqual(post_reset_idrs, [0, 1, 2])
+
+    def test_unthrottled_player_and_unbuffered_relay_subscription(self):
+        # 1) _default_player_factory passes timeout=8 and disables _throttle_playback
+        created_calls: list[tuple[str, dict]] = []
+
+        class StubMediaPlayer:
+            def __init__(self, url, *, format=None, options=None, timeout=None):  # noqa: A002
+                self._throttle_playback = True
+                created_calls.append((url, {"format": format, "options": options, "timeout": timeout}))
+
+        with mock.patch.object(streamer, "MediaPlayer", StubMediaPlayer):
+            stub = streamer._default_player_factory("rtmps://example/live", format="flv", options={"fflags": "nobuffer"})
+        self.assertFalse(stub._throttle_playback)
+        self.assertEqual(created_calls[0][1]["timeout"], 8)
+
+        # 2) _open_upstream disables _throttle_playback on any player and subscribes with buffered=False
+        sessions_payload = {
+            "sessions": [{"id": "sess-unbuf", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+            "ice_servers": ICE_SERVERS,
+        }
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, sessions_payload)
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        throttled_players: list[FakePlayer] = []
+        relay_calls: list[tuple[str, bool]] = []
+
+        class ThrottledPlayer(FakePlayer):
+            def __init__(self, url, *, format, options):  # noqa: A002
+                super().__init__(url, format=format, options=options)
+                self._throttle_playback = True
+
+        class RecordingRelay:
+            def subscribe(self, track, buffered=True):
+                relay_calls.append((track.kind, buffered))
+                return track
+
+        def make_player(url, *, format, options):  # noqa: A002
+            p = ThrottledPlayer(url, format=format, options=options)
+            throttled_players.append(p)
+            return p
+
+        ms, _, _, _, _, _ = self._make_streamer(
+            backend,
+            http,
+            player_factory=make_player,
+            extra_kwargs={"relay_factory": RecordingRelay, "local_rtmp": False},
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            self.assertEqual(len(throttled_players), 1)
+            self.assertFalse(throttled_players[0]._throttle_playback)
+            self.assertEqual(relay_calls, [("video", False), ("audio", False)])
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_live_drain_updates_last_frame_and_reopens_stale_or_dead_upstream(self):
+        sessions_list: list[dict] = []
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(sessions_list), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+
+        class AsyncFakeTrack(FakeTrack):
+            def __init__(self, kind: str, mode: str):
+                super().__init__(kind)
+                self.mode = mode
+                self.queue: asyncio.Queue = asyncio.Queue()
+
+            async def recv(self):
+                item = await self.queue.get()
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        class AsyncFakePlayer(FakePlayer):
+            def __init__(self, url, *, format, options, mode: str):  # noqa: A002
+                super().__init__(url, format=format, options=options)
+                self.video = AsyncFakeTrack("video", mode)
+
+        class BufferedRecordingRelay:
+            def __init__(self):
+                self.calls: list[tuple[str, bool]] = []
+
+            def subscribe(self, track, buffered=True):
+                self.calls.append((track.kind, buffered))
+                return track
+
+        created_players: list[AsyncFakePlayer] = []
+        created_relays: list[BufferedRecordingRelay] = []
+
+        def make_player(url, *, format, options):  # noqa: A002
+            p = AsyncFakePlayer(url, format=format, options=options, mode="live")
+            created_players.append(p)
+            return p
+
+        def make_relay():
+            r = BufferedRecordingRelay()
+            created_relays.append(r)
+            return r
+
+        ms, _, _, _, _, _ = self._make_streamer(
+            backend,
+            http,
+            player_factory=make_player,
+            extra_kwargs={
+                "relay_factory": make_relay,
+                "local_rtmp": False,
+                "upstream_stale_after": 0.05,
+            },
+        )
+
+        async def run():
+            # Prewarm opens upstream #1 and starts the live drain task
+            warmed = await ms.prewarm_upstreams()
+            self.assertEqual(warmed, 1)
+            self.assertEqual(len(created_players), 1)
+            up1 = ms._upstreams[BABY.uid]
+            self.assertIsNotNone(up1.drain_task)
+
+            # Deliver a frame -> drain task updates last_frame_at and upstream is fresh
+            await created_players[0].video.queue.put(object())
+            await asyncio.sleep(0.01)
+            self.assertIsNotNone(up1.last_frame_at)
+            self.assertFalse(ms._is_upstream_stale(up1))
+            self.assertEqual(created_relays[0].calls, [("video", False)])
+
+            # Let frames stall beyond upstream_stale_after -> detected as stale and reopened on session request
+            await asyncio.sleep(0.07)
+            self.assertTrue(ms._is_upstream_stale(up1))
+
+            sessions_list[:] = [{"id": "sess-fresh", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}]
+            await ms.reconcile_sessions()
+            self.assertEqual(len(created_players), 2)
+            self.assertTrue(created_players[0].closed)
+            up2 = ms._upstreams[BABY.uid]
+            self.assertIsNot(up2, up1)
+
+            # Close viewer session (keeps upstream #2 warm), then simulate upstream EOF -> self-tears down zombie
+            await ms.close_session("sess-fresh")
+            self.assertIn(BABY.uid, ms._upstreams)
+            await created_players[1].video.queue.put(EOFError("rtmp eof"))
+            await asyncio.sleep(0.03)
+            self.assertNotIn(BABY.uid, ms._upstreams)
+            self.assertTrue(created_players[1].closed)
+            self.assertEqual(up2.last_frame_at, 0.0)
+
+            # Prewarm opens a fresh upstream #3; verify prewarm also replaces a stalled upstream
+            self.assertEqual(await ms.prewarm_upstreams(), 1)
+            self.assertEqual(len(created_players), 3)
+            await asyncio.sleep(0.07)
+            self.assertTrue(ms._is_upstream_stale(ms._upstreams[BABY.uid]))
+            self.assertEqual(await ms.prewarm_upstreams(), 1)
+            self.assertEqual(len(created_players), 4)
+            self.assertTrue(created_players[2].closed)
+
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_keyframe_requested_on_pc_connected_with_followup(self):
+        sessions_payload = {
+            "sessions": [{"id": "sess-kf", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+            "ice_servers": ICE_SERVERS,
+        }
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, sessions_payload)
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+
+        class FakeSender:
+            def __init__(self, kind: str):
+                self.kind = kind
+                self.keyframes = 0
+
+            def _send_keyframe(self) -> None:
+                self.keyframes += 1
+
+        class SenderPC(FakePeerConnection):
+            def __init__(self, ice_servers):
+                super().__init__(ice_servers)
+                self.video_sender = FakeSender("video")
+                self.audio_sender = FakeSender("audio")
+
+            def getSenders(self):
+                return [self.video_sender, self.audio_sender]
+
+        pcs: list[SenderPC] = []
+
+        def make_pc(ice_servers):
+            pc = SenderPC(ice_servers)
+            pcs.append(pc)
+            return pc
+
+        ms, _, _, _, _, _ = self._make_streamer(
+            backend,
+            http,
+            pc_factory=make_pc,
+            extra_kwargs={"local_rtmp": False},
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            self.assertEqual(len(pcs), 1)
+            pc = pcs[0]
+            self.assertEqual(pc.video_sender.keyframes, 0)
+
+            # Transition to connected triggers immediate keyframe on video sender only
+            pc.connectionState = "connected"
+            pc.emit("connectionstatechange")
+            self.assertEqual(pc.video_sender.keyframes, 1)
+            self.assertEqual(pc.audio_sender.keyframes, 0)
+
+            # Duplicate state change to ICE completed does not double-trigger immediate keyframe
+            pc.iceConnectionState = "completed"
+            pc.emit("iceconnectionstatechange")
+            self.assertEqual(pc.video_sender.keyframes, 1)
+
+            # Scheduled 250ms follow-up fires once while PC is still connected
+            await asyncio.sleep(0.30)
+            self.assertEqual(pc.video_sender.keyframes, 2)
+            self.assertEqual(pc.audio_sender.keyframes, 0)
+
+            await ms.close_all()
+
+        asyncio.run(run())
 
 
 class NanitCameraWrapperTests(unittest.TestCase):

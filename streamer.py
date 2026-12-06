@@ -55,8 +55,8 @@ except ImportError:
 H264_DEFAULT_BITRATE = 4_000_000
 H264_MIN_BITRATE = 1_500_000
 H264_MAX_BITRATE = 8_000_000
-H264_KEYINT = 20
-H264_MIN_KEYINT = 10
+H264_KEYINT = 10
+H264_MIN_KEYINT = 5
 VP8_DEFAULT_BITRATE = 3_000_000
 VP8_MIN_BITRATE = 1_000_000
 VP8_MAX_BITRATE = 6_000_000
@@ -93,11 +93,12 @@ def _configure_high_quality_video() -> None:
             ):
                 self.reset()
 
-            is_first_frame = self.codec is None
-            if force_keyframe or is_first_frame:
+            count = getattr(self, "_miara_frames_encoded", 0)
+            if force_keyframe or count < 3:
                 frame.pict_type = av.video.frame.PictureType.I
             else:
                 frame.pict_type = av.video.frame.PictureType.NONE
+            self._miara_frames_encoded = count + 1
 
             if self.codec is None:
                 self.codec = av.CodecContext.create("libx264", "w")
@@ -123,7 +124,14 @@ def _configure_high_quality_video() -> None:
             if data_to_send:
                 yield from self._split_bitstream(data_to_send)
 
+        orig_reset = encoder_cls.reset
+
+        def _reset_1080p(self: Any) -> None:
+            orig_reset(self)
+            self._miara_frames_encoded = 0
+
         encoder_cls._encode_frame = _encode_frame_1080p
+        encoder_cls.reset = _reset_1080p
         encoder_cls._miara_1080p_patched = True
 
 
@@ -211,6 +219,35 @@ def _prefer_h264_codecs(pc: Any) -> None:
         pass
 
 
+def _request_pc_keyframes(pc: Any) -> None:
+    """Request an immediate IDR keyframe on every video RTP sender of a peer connection."""
+    get_senders = getattr(pc, "getSenders", None)
+    if not callable(get_senders):
+        return
+    try:
+        senders = get_senders() or []
+    except Exception:
+        return
+    for sender in senders:
+        kind = getattr(sender, "kind", None) or getattr(getattr(sender, "track", None), "kind", None)
+        if kind != "video":
+            continue
+        send_kf = getattr(sender, "_send_keyframe", None)
+        if callable(send_kf):
+            try:
+                send_kf()
+            except Exception:
+                pass
+
+
+def _subscribe_unbuffered(relay: Any, track: Any) -> Any:
+    """Subscribe to a MediaRelay track without frame buffering (with fallback for simple test fakes)."""
+    try:
+        return relay.subscribe(track, buffered=False)
+    except TypeError:
+        return relay.subscribe(track)
+
+
 def _default_frame_grabber(rtmps_url: str) -> bytes | None:
     """Decode one keyframe from an RTMPS FLV stream and encode it as a crisp JPEG snapshot."""
     if av is None:
@@ -258,6 +295,7 @@ LOCAL_PLAYER_OPEN_TIMEOUT = 4.0
 LOCAL_RTMP_LISTEN_DELAY = 0.08
 LOCAL_RTMP_COOLDOWN = 600.0
 IDLE_STOP_GRACE = 600.0
+UPSTREAM_STALE_FRAME_SECONDS = 4.0
 
 PLAYER_OPTIONS: dict[str, str] = {
     "rtmp_live": "live",
@@ -414,7 +452,9 @@ def _default_pc_factory(ice_servers: list[dict]) -> Any:
 
 
 def _default_player_factory(url: str, *, format: str, options: dict[str, str]) -> Any:  # noqa: A002
-    return MediaPlayer(url, format=format, options=options)
+    player = MediaPlayer(url, format=format, options=options, timeout=8)
+    player._throttle_playback = False
+    return player
 
 
 def _default_relay_factory() -> Any:
@@ -439,6 +479,10 @@ class _Upstream:
     stop_task: asyncio.Task | None = None
     owns_push: bool = True
     is_local: bool = False
+    opened_at: float = field(default_factory=time.monotonic)
+    last_frame_at: float | None = None
+    drain_task: asyncio.Task | None = None
+    drain_proxy: Any = None
 
 
 class MonitorStreamer:
@@ -463,6 +507,7 @@ class MonitorStreamer:
         keepalive_interval: float = KEEPALIVE_INTERVAL,
         readings_interval: float = STREAM_READINGS_INTERVAL,
         idle_stop_grace: float = IDLE_STOP_GRACE,
+        upstream_stale_after: float = UPSTREAM_STALE_FRAME_SECONDS,
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
         frame_grabber: Callable[[str], bytes | None] | None = None,
@@ -496,6 +541,7 @@ class MonitorStreamer:
         self.keepalive_interval = keepalive_interval
         self.readings_interval = readings_interval
         self.idle_stop_grace = max(0.0, float(idle_stop_grace))
+        self.upstream_stale_after = max(0.0, float(upstream_stale_after))
         self.snapshot_every = snapshot_every
 
         self._local_rtmp_override = local_rtmp
@@ -1159,6 +1205,9 @@ class MonitorStreamer:
                     return None, "busy", "stream_limit"
                 return None, "failed", "failed"
 
+        if hasattr(player, "_throttle_playback"):
+            player._throttle_playback = False
+
         relay = self._relay_factory()
         upstream = _Upstream(
             baby=baby,
@@ -1173,7 +1222,54 @@ class MonitorStreamer:
         self._streaming_event.set()
         upstream.keepalive_task = asyncio.create_task(self._keepalive_loop(baby.uid))
         upstream.readings_task = asyncio.create_task(self._readings_loop(baby.uid))
+        video_track = getattr(player, "video", None)
+        if video_track is not None and callable(getattr(video_track, "recv", None)):
+            upstream.drain_task = asyncio.create_task(self._drain_upstream(baby.uid, upstream))
         return upstream, None, None
+
+    def _is_upstream_stale(self, upstream: _Upstream) -> bool:
+        """Return True if an active frame-drain upstream has died or stopped delivering frames."""
+        if upstream.drain_task is None:
+            return False
+        if upstream.drain_task.done():
+            return True
+        now = time.monotonic()
+        if upstream.last_frame_at is not None:
+            return (now - upstream.last_frame_at) > self.upstream_stale_after
+        return (now - upstream.opened_at) > self.upstream_stale_after
+
+    async def _drain_upstream(self, baby_uid: str, upstream: _Upstream) -> None:
+        """Continuously drain decoded video frames so FLV buffers stay fresh and dead upstreams self-heal."""
+        video_track = getattr(upstream.player, "video", None)
+        if video_track is None or not callable(getattr(video_track, "recv", None)):
+            return
+        proxy = _subscribe_unbuffered(upstream.relay, video_track)
+        upstream.drain_proxy = proxy
+        failed = False
+        try:
+            while True:
+                await proxy.recv()
+                upstream.last_frame_at = time.monotonic()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            upstream.last_frame_at = 0.0
+            failed = True
+        finally:
+            stop = getattr(proxy, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+            if upstream.drain_proxy is proxy:
+                upstream.drain_proxy = None
+
+        if failed and not upstream.sessions:
+            async with self._lock_for(baby_uid):
+                current = self._upstreams.get(baby_uid)
+                if current is upstream and not current.sessions:
+                    await self._teardown_upstream(baby_uid, upstream)
 
     async def prewarm_upstreams(self, baby_uids: set[str] | None = None) -> int:
         """Ensure an upstream is open and warm for target babies without blocking callers or fighting active streams."""
@@ -1197,7 +1293,10 @@ class MonitorStreamer:
                 existing = self._upstreams.get(baby.uid)
                 if existing is not None:
                     video_track = getattr(existing.player, "video", None)
-                    if video_track is not None and getattr(video_track, "readyState", "live") == "ended":
+                    if (
+                        (video_track is not None and getattr(video_track, "readyState", "live") == "ended")
+                        or self._is_upstream_stale(existing)
+                    ):
                         await self._teardown_upstream(baby.uid, existing)
                     else:
                         if not existing.sessions and baby.uid not in self._sleeping_babies and self.idle_stop_grace > 0:
@@ -1299,7 +1398,10 @@ class MonitorStreamer:
                             pass
                     upstream.stop_task = None
                     video_track = getattr(upstream.player, "video", None)
-                    if video_track is not None and getattr(video_track, "readyState", "live") == "ended":
+                    if (
+                        (video_track is not None and getattr(video_track, "readyState", "live") == "ended")
+                        or self._is_upstream_stale(upstream)
+                    ):
                         await self._teardown_upstream(baby.uid, upstream)
                         upstream = None
 
@@ -1321,11 +1423,27 @@ class MonitorStreamer:
                     if getattr(pc, "iceGatheringState", None) == "complete":
                         ice_done.set()
 
+                keyframe_triggered = False
+
                 def _on_state_change() -> None:
+                    nonlocal keyframe_triggered
                     conn = getattr(pc, "connectionState", None)
                     ice = getattr(pc, "iceConnectionState", None)
                     if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
                         asyncio.ensure_future(self.close_session(sid))
+                        return
+                    if not keyframe_triggered and (conn == "connected" or ice in ("connected", "completed")):
+                        keyframe_triggered = True
+                        _request_pc_keyframes(pc)
+
+                        def _followup_keyframe() -> None:
+                            if getattr(pc, "connectionState", None) not in TERMINAL_PC_STATES:
+                                _request_pc_keyframes(pc)
+
+                        try:
+                            asyncio.get_running_loop().call_later(0.25, _followup_keyframe)
+                        except RuntimeError:
+                            pass
 
                 if hasattr(pc, "on"):
                     pc.on("icegatheringstatechange", _on_ice_gathering)
@@ -1336,10 +1454,10 @@ class MonitorStreamer:
                     video_track = getattr(upstream.player, "video", None)
                     audio_track = getattr(upstream.player, "audio", None)
                     if video_track is not None:
-                        pc.addTrack(upstream.relay.subscribe(video_track))
+                        pc.addTrack(_subscribe_unbuffered(upstream.relay, video_track))
                         _prefer_h264_codecs(pc)
                     if audio_track is not None:
-                        pc.addTrack(upstream.relay.subscribe(audio_track))
+                        pc.addTrack(_subscribe_unbuffered(upstream.relay, audio_track))
 
                     offer = self._sdp_factory(offer_sdp, "offer")
                     await pc.setRemoteDescription(offer)
@@ -1395,7 +1513,7 @@ class MonitorStreamer:
             self._streaming_event.clear()
 
         current_task = asyncio.current_task()
-        for task in (upstream.stop_task, upstream.keepalive_task, upstream.readings_task):
+        for task in (upstream.stop_task, upstream.keepalive_task, upstream.readings_task, upstream.drain_task):
             if task is not None and task is not current_task and not task.done():
                 task.cancel()
                 try:
@@ -1407,6 +1525,16 @@ class MonitorStreamer:
         upstream.stop_task = None
         upstream.keepalive_task = None
         upstream.readings_task = None
+        upstream.drain_task = None
+
+        if upstream.drain_proxy is not None:
+            stop = getattr(upstream.drain_proxy, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+            upstream.drain_proxy = None
 
         _stop_player(upstream.player)
         if upstream.owns_push:
