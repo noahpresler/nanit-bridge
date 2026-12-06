@@ -248,6 +248,33 @@ def _subscribe_unbuffered(relay: Any, track: Any) -> Any:
         return relay.subscribe(track)
 
 
+def _encode_frame_jpeg(frame: Any) -> bytes | None:
+    """Encode a decoded `av.VideoFrame` into a crisp JPEG snapshot (capped at 1280px wide)."""
+    if av is None or frame is None:
+        return None
+    try:
+        w, h = frame.width or 1280, frame.height or 720
+        if w > 1280:
+            h = max(2, int(round(h * (1280 / w))) & ~1)
+            w = 1280
+        scaled = frame.reformat(width=w, height=h, format="yuvj420p")
+        buf = io.BytesIO()
+        out = av.open(buf, mode="w", format="image2pipe")
+        stream = out.add_stream("mjpeg", rate=1)
+        stream.width = w
+        stream.height = h
+        stream.pix_fmt = "yuvj420p"
+        for pkt in stream.encode(scaled):
+            out.mux(pkt)
+        for pkt in stream.encode(None):
+            out.mux(pkt)
+        out.close()
+        data = buf.getvalue()
+        return data if data.startswith(b"\xff\xd8\xff") else None
+    except Exception:
+        return None
+
+
 def _default_frame_grabber(rtmps_url: str) -> bytes | None:
     """Decode one keyframe from an RTMPS FLV stream and encode it as a crisp JPEG snapshot."""
     if av is None:
@@ -255,24 +282,7 @@ def _default_frame_grabber(rtmps_url: str) -> bytes | None:
     container = av.open(rtmps_url, format="flv", options=PLAYER_OPTIONS, timeout=10)
     try:
         for frame in container.decode(video=0):
-            w, h = frame.width or 1280, frame.height or 720
-            if w > 1280:
-                h = max(2, int(round(h * (1280 / w))) & ~1)
-                w = 1280
-            scaled = frame.reformat(width=w, height=h, format="yuvj420p")
-            buf = io.BytesIO()
-            out = av.open(buf, mode="w", format="image2pipe")
-            stream = out.add_stream("mjpeg", rate=1)
-            stream.width = w
-            stream.height = h
-            stream.pix_fmt = "yuvj420p"
-            for pkt in stream.encode(scaled):
-                out.mux(pkt)
-            for pkt in stream.encode(None):
-                out.mux(pkt)
-            out.close()
-            data = buf.getvalue()
-            return data if data.startswith(b"\xff\xd8\xff") else None
+            return _encode_frame_jpeg(frame)
     except Exception:
         return None
     finally:
@@ -481,8 +491,11 @@ class _Upstream:
     is_local: bool = False
     opened_at: float = field(default_factory=time.monotonic)
     last_frame_at: float | None = None
+    last_video_frame: Any = None
     drain_task: asyncio.Task | None = None
     drain_proxy: Any = None
+    audio_drain_task: asyncio.Task | None = None
+    audio_drain_proxy: Any = None
 
 
 class MonitorStreamer:
@@ -511,6 +524,7 @@ class MonitorStreamer:
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
         frame_grabber: Callable[[str], bytes | None] | None = None,
+        frame_encoder: Callable[[Any], bytes | None] | None = None,
         local_rtmp: bool | None = None,
         local_ip_resolver: Callable[[], str | None] | None = None,
         local_port_picker: Callable[[], int] | None = None,
@@ -534,6 +548,7 @@ class MonitorStreamer:
         self._sdp_factory = sdp_factory or _default_sdp_factory
         self._player_in_thread = (player_factory is None) if player_in_thread is None else player_in_thread
         self._frame_grabber = frame_grabber or _default_frame_grabber
+        self._frame_encoder = frame_encoder or _encode_frame_jpeg
 
         self.ice_gather_timeout = ice_gather_timeout
         self.ice_first_candidate_grace = max(0.0, float(ice_first_candidate_grace))
@@ -908,8 +923,18 @@ class MonitorStreamer:
         self.state.setdefault("snapshot_at", {})[baby.uid] = _iso(now)
         return True
 
+    async def _encode_upstream_frame(self, upstream: _Upstream) -> bytes | None:
+        """Encode the latest decoded video frame from an active upstream without opening a second stream."""
+        frame = upstream.last_video_frame
+        if frame is None:
+            return None
+        try:
+            return await asyncio.to_thread(self._frame_encoder, frame)
+        except Exception:
+            return None
+
     async def _capture_stream_snapshot(self, baby: nanit.Baby) -> bytes | None:
-        """Fallback when Nanit's REST /snapshot returns nothing: grab one JPEG frame from RTMPS.
+        """Fallback when Nanit's REST /snapshot returns nothing: encode a live upstream frame or grab from RTMPS.
 
         Never contends with or stops an active or in-flight viewer stream.
         """
@@ -919,6 +944,9 @@ class MonitorStreamer:
             return None
         existing = self._upstreams.get(baby.uid)
         if existing is not None:
+            encoded = await self._encode_upstream_frame(existing)
+            if encoded:
+                return encoded
             if existing.is_local:
                 return None
             try:
@@ -933,6 +961,9 @@ class MonitorStreamer:
                 return None
             existing = self._upstreams.get(baby.uid)
             if existing is not None:
+                encoded = await self._encode_upstream_frame(existing)
+                if encoded:
+                    return encoded
                 if existing.is_local:
                     return None
                 try:
@@ -1225,6 +1256,9 @@ class MonitorStreamer:
         video_track = getattr(player, "video", None)
         if video_track is not None and callable(getattr(video_track, "recv", None)):
             upstream.drain_task = asyncio.create_task(self._drain_upstream(baby.uid, upstream))
+        audio_track = getattr(player, "audio", None)
+        if audio_track is not None and callable(getattr(audio_track, "recv", None)):
+            upstream.audio_drain_task = asyncio.create_task(self._drain_audio_upstream(upstream))
         return upstream, None, None
 
     def _is_upstream_stale(self, upstream: _Upstream) -> bool:
@@ -1248,7 +1282,8 @@ class MonitorStreamer:
         failed = False
         try:
             while True:
-                await proxy.recv()
+                frame = await proxy.recv()
+                upstream.last_video_frame = frame
                 upstream.last_frame_at = time.monotonic()
         except asyncio.CancelledError:
             return
@@ -1270,6 +1305,28 @@ class MonitorStreamer:
                 current = self._upstreams.get(baby_uid)
                 if current is upstream and not current.sessions:
                     await self._teardown_upstream(baby_uid, upstream)
+
+    async def _drain_audio_upstream(self, upstream: _Upstream) -> None:
+        """Drain decoded audio frames while an upstream is warm so `PlayerStreamTrack._queue` never grows unbounded."""
+        audio_track = getattr(upstream.player, "audio", None)
+        if audio_track is None or not callable(getattr(audio_track, "recv", None)):
+            return
+        proxy = _subscribe_unbuffered(upstream.relay, audio_track)
+        upstream.audio_drain_proxy = proxy
+        try:
+            while True:
+                await proxy.recv()
+        except (asyncio.CancelledError, Exception):
+            return
+        finally:
+            stop = getattr(proxy, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
+            if upstream.audio_drain_proxy is proxy:
+                upstream.audio_drain_proxy = None
 
     async def prewarm_upstreams(self, baby_uids: set[str] | None = None) -> int:
         """Ensure an upstream is open and warm for target babies without blocking callers or fighting active streams."""
@@ -1424,12 +1481,16 @@ class MonitorStreamer:
                         ice_done.set()
 
                 keyframe_triggered = False
+                terminal_logged = False
 
                 def _on_state_change() -> None:
-                    nonlocal keyframe_triggered
+                    nonlocal keyframe_triggered, terminal_logged
                     conn = getattr(pc, "connectionState", None)
                     ice = getattr(pc, "iceConnectionState", None)
                     if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
+                        if not terminal_logged and (conn == "failed" or ice == "failed"):
+                            terminal_logged = True
+                            self.out(f"Monitor WebRTC failed (conn={conn}, ice={ice})")
                         asyncio.ensure_future(self.close_session(sid))
                         return
                     if not keyframe_triggered and (conn == "connected" or ice in ("connected", "completed")):
@@ -1513,7 +1574,13 @@ class MonitorStreamer:
             self._streaming_event.clear()
 
         current_task = asyncio.current_task()
-        for task in (upstream.stop_task, upstream.keepalive_task, upstream.readings_task, upstream.drain_task):
+        for task in (
+            upstream.stop_task,
+            upstream.keepalive_task,
+            upstream.readings_task,
+            upstream.drain_task,
+            upstream.audio_drain_task,
+        ):
             if task is not None and task is not current_task and not task.done():
                 task.cancel()
                 try:
@@ -1526,15 +1593,19 @@ class MonitorStreamer:
         upstream.keepalive_task = None
         upstream.readings_task = None
         upstream.drain_task = None
+        upstream.audio_drain_task = None
+        upstream.last_video_frame = None
 
-        if upstream.drain_proxy is not None:
-            stop = getattr(upstream.drain_proxy, "stop", None)
-            if callable(stop):
-                try:
-                    stop()
-                except Exception:
-                    pass
-            upstream.drain_proxy = None
+        for proxy in (upstream.drain_proxy, upstream.audio_drain_proxy):
+            if proxy is not None:
+                stop = getattr(proxy, "stop", None)
+                if callable(stop):
+                    try:
+                        stop()
+                    except Exception:
+                        pass
+        upstream.drain_proxy = None
+        upstream.audio_drain_proxy = None
 
         _stop_player(upstream.player)
         if upstream.owns_push:
