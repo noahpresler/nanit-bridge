@@ -1691,5 +1691,129 @@ class FastIceAddressFilterTests(unittest.TestCase):
         self.assertEqual(streamer._filter_ice_addresses(addrs), addrs)
 
 
+class CribPresenceTests(unittest.TestCase):
+    def _ev(self, key: str, at: datetime) -> dict:
+        return {"kind": "event", "key": key, "time": at.timestamp()}
+
+    def test_crib_presence_derives_state_activity_and_removal_grace(self):
+        now = T0
+        # Open sleep -> in_crib with FELL_ASLEEP activity.
+        feed = [self._ev("FELL_ASLEEP", now - timedelta(minutes=10))]
+        state, act, rem = bridge.crib_presence(feed, asleep=True, settling_at=None, now=now)
+        self.assertEqual(state, "in_crib")
+        self.assertEqual(act, now - timedelta(minutes=10))
+        self.assertIsNone(rem)
+
+        # Put in bed within SETTLE_WINDOW -> in_crib.
+        put_at = now - timedelta(minutes=5)
+        state, act, rem = bridge.crib_presence(
+            [self._ev("PUT_IN_BED", put_at)], asleep=False, settling_at=put_at, now=now
+        )
+        self.assertEqual(state, "in_crib")
+        self.assertEqual(act, put_at)
+        self.assertIsNone(rem)
+
+        # Stale PUT_IN_BED beyond SETTLE_WINDOW -> empty.
+        stale = now - bridge.SETTLE_WINDOW - timedelta(minutes=5)
+        state, _, _ = bridge.crib_presence(
+            [self._ev("PUT_IN_BED", stale)], asleep=False, settling_at=stale, now=now
+        )
+        self.assertEqual(state, "empty")
+
+        # REMOVED clears prior activity and suppresses residual motion within 60s grace.
+        removed = now - timedelta(minutes=2)
+        feed_removed = [
+            self._ev("PUT_IN_BED", now - timedelta(minutes=40)),
+            self._ev("REMOVED", removed),
+            self._ev("MOTION", removed + timedelta(seconds=30)),
+        ]
+        state, act, rem = bridge.crib_presence(feed_removed, asleep=False, settling_at=None, now=now)
+        self.assertEqual(state, "empty")
+        self.assertIsNone(act)
+        self.assertEqual(rem, removed)
+
+        # Fresh MOTION > 60s after REMOVED counts as new crib activity.
+        fresh_motion = removed + timedelta(seconds=90)
+        state, act, rem = bridge.crib_presence(
+            feed_removed + [self._ev("MOTION", fresh_motion)], asleep=False, settling_at=None, now=now
+        )
+        self.assertEqual(state, "empty")
+        self.assertEqual(act, fresh_motion)
+        self.assertEqual(rem, removed)
+
+    def test_sync_crib_presence_and_realtime_motion_push(self):
+        http = RouterHttp(lambda m, p, b, h: Resp(200, {"monitor_id": "m1", "child_id": CHILD, "label": "Nursery", "status": "online"}))
+        backend = FakeNanitBackend()
+        n = nanit.Nanit(rest=backend)
+        ms = streamer.MonitorStreamer(
+            n, make_client(http), {BABY.uid: CHILD}, state={},
+            pc_factory=FakePeerConnection,
+            player_factory=lambda u, **kw: FakePlayer(u, **kw),
+            relay_factory=FakeRelay,
+            sdp_factory=FakeSDP,
+        )
+        ms.set_babies([BABY])
+        ms.motion_push_debounce = 0.0
+
+        async def run():
+            # Initial sync registers monitor with empty crib.
+            pushed = await ms.sync_crib_presence({BABY.uid: ("empty", None, T0 - timedelta(minutes=10))})
+            self.assertEqual(pushed, 1)
+            # Identical state does not send a redundant POST /monitors.
+            pushed2 = await ms.sync_crib_presence({BABY.uid: ("empty", None, T0 - timedelta(minutes=10))})
+            self.assertEqual(pushed2, 0)
+
+            # Motion within 60s of removal is ignored.
+            ms._on_camera_motion(BABY.uid, T0 - timedelta(minutes=10) + timedelta(seconds=20))
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(http.calls_for("/monitors")), 1)
+
+            # Real-time motion after grace pushes updated crib_activity_at immediately.
+            motion_at = T0 - timedelta(minutes=1)
+            ms._on_camera_motion(BABY.uid, motion_at)
+            await asyncio.sleep(0.05)
+            calls = http.calls_for("/monitors")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[-1]["body"]["crib_state"], "empty")
+            self.assertEqual(calls[-1]["body"]["crib_activity_at"], bridge.iso(motion_at))
+
+            # Feed sync transitioning to in_crib pushes again.
+            pushed3 = await ms.sync_crib_presence({BABY.uid: ("in_crib", T0, None)})
+            self.assertEqual(pushed3, 1)
+            calls = http.calls_for("/monitors")
+            self.assertEqual(calls[-1]["body"]["crib_state"], "in_crib")
+
+        asyncio.run(run())
+
+    def test_falls_back_cleanly_when_older_server_rejects_crib_fields(self):
+        seen: list[dict] = []
+
+        def handler(method, path, body, headers):
+            if path == "/monitors":
+                seen.append(dict(body))
+                if "crib_state" in body:
+                    return Resp(400, {"error": {"code": "invalid", "message": "Unknown field crib_state."}})
+                return Resp(200, {"monitor_id": "m1", "child_id": CHILD, "label": "Nursery", "status": "online"})
+            return Resp(200, {})
+
+        http = RouterHttp(handler)
+        ms = streamer.MonitorStreamer(
+            nanit.Nanit(rest=FakeNanitBackend()), make_client(http), {BABY.uid: CHILD}, state={},
+            snapshot_only=True,
+        )
+        ms.set_babies([BABY])
+        ms.set_crib_presence({BABY.uid: ("empty", None, None)})
+
+        async def run():
+            ok = await ms.register_all()
+            self.assertTrue(ok)
+            self.assertFalse(ms._crib_fields_supported)
+
+        asyncio.run(run())
+        self.assertEqual(len(seen), 2)
+        self.assertIn("crib_state", seen[0])
+        self.assertNotIn("crib_state", seen[1])
+
+
 if __name__ == "__main__":
     unittest.main()

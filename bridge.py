@@ -112,6 +112,54 @@ async def fetch_async(n: nanit.Nanit, state: dict, now: datetime) -> list[dict]:
 STARTS = {"FELL_ASLEEP", "PUT_TO_SLEEP"}
 ENDS = {"WOKE_UP", "REMOVED_ASLEEP", "REMOVED"}
 IN_BED = {"PUT_IN_BED"}
+CRIB_OUT = {"REMOVED", "REMOVED_ASLEEP", "LEAVING"}
+CRIB_MOTION = {"VISIT", "MOTION"}
+REMOVAL_MOTION_GRACE = timedelta(seconds=60)
+
+
+def crib_presence(
+    feed: list[dict],
+    *,
+    asleep: bool,
+    settling_at: datetime | None,
+    now: datetime,
+) -> tuple[str, datetime | None, datetime | None]:
+    """Derive `(crib_state, crib_activity_at, removed_at)` from Nanit's feed + live sleep state.
+
+    - `crib_state` is `'in_crib'` when the baby has an open Nanit sleep or was put in bed within
+      `SETTLE_WINDOW` and not removed; otherwise `'empty'`.
+    - `crib_activity_at` is the latest occupancy activity (put-in-bed, sleep start, visit, or
+      crib motion) not superseded by a removal (with a 60s grace after removal so lifting the
+      baby out doesn't look like a put-down).
+    """
+    is_settling_now = settling_at is not None and (now - settling_at) < SETTLE_WINDOW
+    crib_state = "in_crib" if (asleep or is_settling_now) else "empty"
+
+    valid = [
+        e for e in feed
+        if e.get("kind", "event") == "event"
+        and not e.get("deleted_at")
+        and e.get("time") is not None
+    ]
+    out_times = [
+        datetime.fromtimestamp(float(e["time"]), timezone.utc)
+        for e in valid
+        if e.get("key") in CRIB_OUT
+    ]
+    removed_at = max(out_times, default=None)
+
+    activity_times: list[datetime] = []
+    for e in valid:
+        key = e.get("key")
+        at = datetime.fromtimestamp(float(e["time"]), timezone.utc)
+        if key in STARTS | IN_BED:
+            if removed_at is None or at > removed_at:
+                activity_times.append(at)
+        elif key in CRIB_MOTION:
+            if removed_at is None or at > removed_at + REMOVAL_MOTION_GRACE:
+                activity_times.append(at)
+    activity_at = max(activity_times, default=None)
+    return crib_state, activity_at, removed_at
 
 
 def settling_since(feed: list[dict]) -> datetime | None:
@@ -910,12 +958,25 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
     state["last_sync"] = iso(now)
 
     babies = _babies_from_items(items)
+    cur_sleeping = sleeping_baby_uids(state)
+    presence_by_baby: dict[str, tuple[str | None, datetime | None, datetime | None]] = {}
+    for it in items:
+        if it.get("type") != "baby" or not it.get("uid"):
+            continue
+        uid = it["uid"]
+        settled_raw = (state.get("settling") or {}).get(uid)
+        settled_at = parse_time(settled_raw) if settled_raw else None
+        presence_by_baby[uid] = crib_presence(
+            it.get("feed", []),
+            asleep=uid in cur_sleeping,
+            settling_at=settled_at,
+            now=now,
+        )
+
     if monitor is not None:
         monitor.set_babies(babies)
-        if not monitor._registered:
-            await monitor.register_all()
+        await monitor.sync_crib_presence(presence_by_baby)
         prev_sleeping = monitor.sleeping_babies
-        cur_sleeping = sleeping_baby_uids(state)
         monitor.set_sleeping_babies(cur_sleeping)
         newly_asleep = cur_sleeping - prev_sleeping
         if newly_asleep and monitor.video_capable and not monitor.disabled:
@@ -928,6 +989,7 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
             out=lambda s: print((f"{stamp()} " if quiet else "") + s, file=sys.stderr),
         )
         one_shot.set_babies(babies)
+        one_shot.set_crib_presence(presence_by_baby)
         await one_shot.register_all()
         await one_shot.upload_snapshots(force=False, now=now)
     return summary

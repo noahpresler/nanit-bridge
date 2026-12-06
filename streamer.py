@@ -516,6 +516,14 @@ class MonitorStreamer:
         self._sleeping_babies: set[str] = set()
         self._last_snapshot_at: dict[str, datetime] = {}
         self._last_night_vision: dict[str, bool | None] = {}
+        self._crib_state: dict[str, str | None] = {}
+        self._crib_activity_at: dict[str, datetime | None] = {}
+        self._crib_removed_at: dict[str, datetime | None] = {}
+        self._last_sent_crib: dict[str, tuple[str | None, str | None]] = {}
+        self._crib_fields_supported: bool = True
+        self._last_motion_push_mono: dict[str, float] = {}
+        self.motion_push_debounce: float = 30.0
+        self.removal_motion_grace: timedelta = timedelta(seconds=60)
 
         self._upstreams: dict[str, _Upstream] = {}
         self._session_to_baby: dict[str, str] = {}
@@ -523,6 +531,10 @@ class MonitorStreamer:
         self._handled_sessions: set[str] = set()
         self._baby_locks: dict[str, asyncio.Lock] = {}
         self._streaming_event = asyncio.Event()
+
+        set_motion_cb = getattr(self.nanit, "set_motion_callback", None)
+        if callable(set_motion_cb):
+            set_motion_cb(self._on_camera_motion)
 
     @property
     def video_capable(self) -> bool:
@@ -653,7 +665,150 @@ class MonitorStreamer:
             return baby.name.strip()
         return "Nursery"
 
-    # -- registration & snapshots ------------------------------------------------------------
+    # -- registration, crib presence & snapshots ---------------------------------------------
+
+    def _is_unknown_crib_field_error(self, exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "unknown field" in msg and ("crib_state" in msg or "crib_activity_at" in msg)
+
+    def _apply_crib_presence_local(
+        self,
+        baby_uid: str,
+        crib_state: str | None,
+        feed_activity_at: datetime | None,
+        removed_at: datetime | None,
+    ) -> None:
+        """Merge feed-derived crib presence with any newer real-time WebSocket motion timestamp."""
+        self._crib_state[baby_uid] = crib_state
+        self._crib_removed_at[baby_uid] = removed_at
+        best = feed_activity_at
+        prev_ws = self._crib_activity_at.get(baby_uid)
+        if prev_ws is not None:
+            if removed_at is None or prev_ws > removed_at + self.removal_motion_grace:
+                if best is None or prev_ws > best:
+                    best = prev_ws
+        self._crib_activity_at[baby_uid] = best
+
+    def set_crib_presence(
+        self,
+        presence_by_baby: dict[str, tuple[str | None, datetime | None, datetime | None]],
+    ) -> None:
+        """Update in-memory crib presence before `register_all()`."""
+        for baby_uid, (crib_state, activity_at, removed_at) in presence_by_baby.items():
+            self._apply_crib_presence_local(baby_uid, crib_state, activity_at, removed_at)
+
+    def _on_camera_motion(self, baby_uid: str, at: datetime) -> None:
+        """Handle real-time camera motion_alert from the open WebSocket and push debounced updates."""
+        if not baby_uid:
+            return
+        removed_at = self._crib_removed_at.get(baby_uid)
+        if removed_at is not None and at <= removed_at + self.removal_motion_grace:
+            return
+        prev = self._crib_activity_at.get(baby_uid)
+        if prev is None or at > prev:
+            self._crib_activity_at[baby_uid] = at
+        if self.disabled or not self._registered or not self._crib_fields_supported:
+            return
+        now_mono = time.monotonic()
+        last_push = self._last_motion_push_mono.get(baby_uid)
+        if last_push is not None and now_mono - last_push < self.motion_push_debounce:
+            return
+        self._last_motion_push_mono[baby_uid] = now_mono
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._push_monitor_presence(baby_uid))
+
+    async def _push_monitor_presence(self, baby_uid: str) -> None:
+        baby = self._babies.get(baby_uid)
+        if baby is None:
+            return
+        child_id = self.children.get(baby.uid) or self.children.get("*")
+        if not child_id:
+            return
+        pairs = self._mapped_pairs()
+        await self._upsert_monitor(baby, child_id, total=len(pairs))
+
+    async def sync_crib_presence(
+        self,
+        presence_by_baby: dict[str, tuple[str | None, datetime | None, datetime | None]],
+        *,
+        status: str = "online",
+    ) -> int:
+        """Update crib presence from a feed sync and push `POST /monitors` only for babies that changed."""
+        self.set_crib_presence(presence_by_baby)
+        if self.disabled:
+            return 0
+        pairs = self._mapped_pairs()
+        if not pairs:
+            return 0
+        if not self._registered:
+            return len(pairs) if await self.register_all(status=status) else 0
+        if not self._crib_fields_supported:
+            return 0
+        pushed = 0
+        for baby, child_id in pairs:
+            if self.disabled:
+                break
+            cur_state = self._crib_state.get(baby.uid)
+            cur_act = self._crib_activity_at.get(baby.uid)
+            cur_act_iso = _iso(cur_act) if cur_act is not None else None
+            if self._last_sent_crib.get(baby.uid) == (cur_state, cur_act_iso):
+                continue
+            if await self._upsert_monitor(baby, child_id, total=len(pairs), status=status):
+                pushed += 1
+        return pushed
+
+    async def _upsert_monitor(
+        self,
+        baby: nanit.Baby,
+        child_id: str,
+        *,
+        total: int,
+        status: str = "online",
+    ) -> bool:
+        use_video = self.video_capable
+        capabilities = ["video", "audio", "snapshot"] if use_video else ["snapshot"]
+        transport = "webrtc_signaled" if use_video else "snapshot_only"
+        body: dict[str, Any] = {
+            "child_id": child_id,
+            "label": self._monitor_label(baby, total),
+            "capabilities": capabilities,
+            "transport": transport,
+            "status": status,
+        }
+        nv = self.nanit.night_vision(baby)
+        if nv is not None:
+            body["night_vision"] = nv
+            self._last_night_vision[baby.uid] = nv
+        crib_state = self._crib_state.get(baby.uid)
+        crib_act = self._crib_activity_at.get(baby.uid)
+        crib_act_iso = _iso(crib_act) if crib_act is not None else None
+        if self._crib_fields_supported and (crib_state is not None or crib_act_iso is not None):
+            body["crib_state"] = crib_state
+            body["crib_activity_at"] = crib_act_iso
+        key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
+        try:
+            await asyncio.to_thread(self.client.request, "POST", "/monitors", body, key)
+            if self._crib_fields_supported:
+                self._last_sent_crib[baby.uid] = (crib_state, crib_act_iso)
+            return True
+        except Exception as exc:
+            if self._crib_fields_supported and self._is_unknown_crib_field_error(exc):
+                # Older Miara server that doesn't know crib_state / crib_activity_at yet: fall back cleanly.
+                self._crib_fields_supported = False
+                body.pop("crib_state", None)
+                body.pop("crib_activity_at", None)
+                fallback_key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
+                try:
+                    await asyncio.to_thread(self.client.request, "POST", "/monitors", body, fallback_key)
+                    return True
+                except Exception as exc2:
+                    self._handle_monitor_error(exc2, "registration")
+                    return False
+            self._handle_monitor_error(exc, "registration")
+            return False
 
     async def register_all(self, *, status: str = "online") -> bool:
         """Register each mapped baby's monitor with Miara (`POST /monitors`)."""
@@ -662,31 +817,12 @@ class MonitorStreamer:
         pairs = self._mapped_pairs()
         if not pairs:
             return False
-        use_video = self.video_capable
-        capabilities = ["video", "audio", "snapshot"] if use_video else ["snapshot"]
-        transport = "webrtc_signaled" if use_video else "snapshot_only"
         ok = False
         for baby, child_id in pairs:
             if self.disabled:
                 return False
-            body: dict[str, Any] = {
-                "child_id": child_id,
-                "label": self._monitor_label(baby, len(pairs)),
-                "capabilities": capabilities,
-                "transport": transport,
-                "status": status,
-            }
-            nv = self.nanit.night_vision(baby)
-            if nv is not None:
-                body["night_vision"] = nv
-                self._last_night_vision[baby.uid] = nv
-            key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
-            try:
-                await asyncio.to_thread(self.client.request, "POST", "/monitors", body, key)
+            if await self._upsert_monitor(baby, child_id, total=len(pairs), status=status):
                 ok = True
-            except Exception as exc:
-                if self._handle_monitor_error(exc, "registration"):
-                    return False
         if ok:
             self._registered = True
         return ok
