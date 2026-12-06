@@ -582,6 +582,102 @@ class StreamerTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_transient_disconnect_recovers_within_grace_and_requests_keyframe(self):
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {
+                    "sessions": [{"id": "s1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+                    "ice_servers": ICE_SERVERS,
+                })
+            return Resp(200, {"ok": True})
+
+        class FakeSender:
+            def __init__(self, kind):
+                self.kind = kind
+                self.keyframes = 0
+
+            def _send_keyframe(self):
+                self.keyframes += 1
+
+        class KeyframePC(FakePeerConnection):
+            def __init__(self, ice_servers):
+                super().__init__(ice_servers)
+                self.video_sender = FakeSender("video")
+
+            def getSenders(self):
+                return [self.video_sender]
+
+        pcs_local = []
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, _, _, _, logs = self._make_streamer(
+            backend,
+            http,
+            idle_stop_grace=0.0,
+            pc_factory=lambda ice: (pcs_local.append(KeyframePC(ice)) or pcs_local[-1]),
+            extra_kwargs={"pc_disconnect_grace": 0.12},
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            pc = pcs_local[0]
+            pc.connectionState = "connected"
+            pc.iceConnectionState = "connected"
+            pc.emit("connectionstatechange")
+            self.assertEqual(pc.video_sender.keyframes, 1)
+            self.assertTrue(any("Monitor WebRTC connected in" in line for line in logs))
+
+            # Transient ICE disconnect (e.g. phone Wi-Fi blip / brief app switch) must not kill PC immediately.
+            pc.iceConnectionState = "disconnected"
+            pc.emit("iceconnectionstatechange")
+            await asyncio.sleep(0.05)
+            self.assertFalse(pc.closed)
+            self.assertIn("s1", ms.active_session_ids)
+
+            # Recovery before grace expires cancels teardown and requests a fresh keyframe.
+            pc.iceConnectionState = "connected"
+            pc.emit("iceconnectionstatechange")
+            self.assertGreaterEqual(pc.video_sender.keyframes, 2)
+            await asyncio.sleep(0.12)
+            self.assertFalse(pc.closed)
+            self.assertIn("s1", ms.active_session_ids)
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_sustained_disconnect_closes_after_grace(self):
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {
+                    "sessions": [{"id": "s1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+                    "ice_servers": ICE_SERVERS,
+                })
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, pcs, _, _, logs = self._make_streamer(
+            backend,
+            http,
+            idle_stop_grace=0.0,
+            extra_kwargs={"pc_disconnect_grace": 0.08},
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            pc = pcs[0]
+            pc.connectionState = "disconnected"
+            pc.iceConnectionState = "disconnected"
+            pc.emit("connectionstatechange")
+            await asyncio.sleep(0.03)
+            self.assertFalse(pc.closed)
+            await asyncio.sleep(0.09)
+            self.assertTrue(pc.closed)
+            self.assertFalse(ms.has_active_streams)
+            self.assertTrue(any("disconnect grace expired" in line for line in logs))
+
+        asyncio.run(run())
+
     def test_keepalive_and_periodic_room_readings_while_streaming(self):
         def handler(method, path, body, headers):
             if path == "/monitors:sessions":
