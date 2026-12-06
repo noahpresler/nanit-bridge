@@ -443,9 +443,18 @@ def prune_known(state: dict, keep: timedelta, now: datetime | None = None) -> No
         del kept[sid]
 
 
+def sleeping_baby_uids(state: dict) -> set[str]:
+    """Nanit baby UIDs with an open sleep that nobody has ended in Miara."""
+    return {
+        uid
+        for uid, o in (state.get("open") or {}).items()
+        if uid and not ended_in_miara(state, o.get("key"))
+    }
+
+
 def is_asleep(state: dict) -> bool:
     """A sleep is going on: Nanit has it open, and nobody has ended it in Miara."""
-    return any(not ended_in_miara(state, o.get("key")) for o in state.get("open", {}).values())
+    return bool(sleeping_baby_uids(state))
 
 
 def is_settling(state: dict, now: datetime) -> bool:
@@ -905,6 +914,13 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
         monitor.set_babies(babies)
         if not monitor._registered:
             await monitor.register_all()
+        prev_sleeping = monitor.sleeping_babies
+        cur_sleeping = sleeping_baby_uids(state)
+        monitor.set_sleeping_babies(cur_sleeping)
+        newly_asleep = cur_sleeping - prev_sleeping
+        if newly_asleep and monitor.video_capable and not monitor.disabled:
+            prewarm_task = asyncio.create_task(monitor.prewarm_upstreams(newly_asleep))
+            prewarm_task.add_done_callback(_consume_task_exception)
         await monitor.upload_snapshots(force=False, now=now)
     elif sync_monitors and client is not None and babies:
         one_shot = streamer.MonitorStreamer(
@@ -961,8 +977,22 @@ def _consume_task_exception(task: asyncio.Task) -> None:
         print(f"{stamp()} Background task failed: {exc}", file=sys.stderr)
 
 
-async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datetime) -> bool:
+async def handle_wake(
+    why: str,
+    n,
+    monitor: streamer.MonitorStreamer,
+    now: datetime,
+    *,
+    spawn_bg=None,
+) -> bool:
     """React to a wake reason from GET /wait. Returns True if a full sleep/room sync should run now."""
+    def _bg(coro) -> asyncio.Task:
+        if spawn_bg is not None:
+            return spawn_bg(coro)
+        task = asyncio.create_task(coro)
+        task.add_done_callback(_consume_task_exception)
+        return task
+
     if why == "monitor_watch":
         print(f"{stamp()} Miara asked to watch live monitor.")
         if not monitor._babies:
@@ -973,8 +1003,7 @@ async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datet
         # Push fresh room readings in the background so WebRTC setup starts with zero
         # contention. Do NOT upload snapshots here: fallback RTMPS frame grabs acquire
         # the per-baby lock and stop the camera stream right as the viewer connects.
-        room_task = asyncio.create_task(monitor.push_room_readings(now=now))
-        room_task.add_done_callback(_consume_task_exception)
+        _bg(monitor.push_room_readings(now=now))
         await monitor.reconcile_sessions()
         return False
     if why == "monitor_stop":
@@ -996,6 +1025,16 @@ async def handle_wake(why: str, n, monitor: streamer.MonitorStreamer, now: datet
         return False
     if why in ("app_opened", "woken"):
         print(f"{stamp()} Miara asked for fresh data.")
+        if why == "app_opened" and monitor.video_capable and not monitor.disabled:
+            async def _prewarm() -> None:
+                if not monitor._babies:
+                    try:
+                        monitor.set_babies(await n.babies())
+                    except Exception:
+                        return
+                await monitor.prewarm_upstreams()
+
+            _bg(_prewarm())
         return True
     return True
 
@@ -1077,7 +1116,7 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
             if why == "timeout":
                 if time.monotonic() >= next_sync_at - 1.5:
                     _trigger_sync()
-            elif await handle_wake(why, n, monitor, datetime.now(timezone.utc)):
+            elif await handle_wake(why, n, monitor, datetime.now(timezone.utc), spawn_bg=_spawn_bg):
                 _trigger_sync()
                 if why == "app_opened" and monitor.video_capable and not monitor.disabled:
                     _spawn_bg(monitor.reconcile_sessions())

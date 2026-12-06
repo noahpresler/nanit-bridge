@@ -211,6 +211,8 @@ class StreamerTests(unittest.TestCase):
         inject_webrtc: bool = True,
         frame_grabber=None,
         player_factory=None,
+        pc_factory=None,
+        extra_kwargs: dict | None = None,
     ):
         pcs: list[FakePeerConnection] = []
         players: list[FakePlayer] = []
@@ -236,13 +238,15 @@ class StreamerTests(unittest.TestCase):
         kw = {}
         if inject_webrtc:
             kw.update(
-                pc_factory=make_pc,
+                pc_factory=pc_factory or make_pc,
                 player_factory=player_factory or make_player,
                 relay_factory=make_relay,
                 sdp_factory=FakeSDP,
             )
         if frame_grabber is not None:
             kw["frame_grabber"] = frame_grabber
+        if extra_kwargs:
+            kw.update(extra_kwargs)
         ms = streamer.MonitorStreamer(
             n,
             make_client(http),
@@ -369,7 +373,8 @@ class StreamerTests(unittest.TestCase):
             self.assertEqual(players[0].options["flags"], "low_delay")
             self.assertEqual(players[0].options["probesize"], "131072")
             self.assertEqual(players[0].options["analyzeduration"], "200000")
-            self.assertEqual(streamer.ICE_GATHER_TIMEOUT, 1.0)
+            self.assertEqual(streamer.ICE_GATHER_TIMEOUT, 0.75)
+            self.assertEqual(streamer.IDLE_STOP_GRACE, 600.0)
             self.assertEqual(len(pcs), 1)
             self.assertEqual(pcs[0].ice_servers, ICE_SERVERS)
             self.assertEqual(len(pcs[0].tracks), 2)  # video + audio
@@ -1031,6 +1036,488 @@ class StreamerTests(unittest.TestCase):
         # Initial sync + 1 coalesced follow-up for the two app_opened wakes that arrived during sync #1
         self.assertEqual(sync_runs, 2)
 
+    def test_detect_lan_ip_override_disable_and_udp_probe(self):
+        with mock.patch.dict(os.environ, {"NANIT_LOCAL_RTMP": "0"}, clear=False):
+            self.assertIsNone(streamer._detect_lan_ip())
+        with mock.patch.dict(os.environ, {"VERCEL": "1", "NANIT_LOCAL_RTMP_IP": "10.0.0.5"}, clear=False):
+            self.assertIsNone(streamer._detect_lan_ip())
+        with mock.patch.dict(os.environ, {"NANIT_LOCAL_RTMP_IP": "192.168.1.99"}, clear=False):
+            os.environ.pop("VERCEL", None)
+            os.environ.pop("NANIT_LOCAL_RTMP", None)
+            self.assertEqual(streamer._detect_lan_ip(), "192.168.1.99")
+
+        class FakeSock:
+            def __init__(self, ip: str):
+                self.ip = ip
+                self.connected = None
+                self.closed = False
+
+            def connect(self, addr):
+                self.connected = addr
+
+            def getsockname(self):
+                return (self.ip, 12345)
+
+            def close(self):
+                self.closed = True
+
+        fake_sock = FakeSock("192.168.4.22")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NANIT_LOCAL_RTMP", None)
+            os.environ.pop("NANIT_LOCAL_RTMP_IP", None)
+            os.environ.pop("VERCEL", None)
+            with mock.patch.object(streamer.socket, "socket", return_value=fake_sock):
+                self.assertEqual(streamer._detect_lan_ip(), "192.168.4.22")
+        self.assertEqual(fake_sock.connected, ("8.8.8.8", 80))
+        self.assertTrue(fake_sock.closed)
+
+    def test_local_rtmp_fast_path_listens_first_keepalives_same_url_and_logs_timing(self):
+        current_sessions = [
+            {"id": "s-loc-1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        events: list[str] = []
+        listener_started = asyncio.Event()
+        stream_started = asyncio.Event()
+        created_players: list[FakePlayer] = []
+
+        async def async_local_player(url: str, *, format: str, options: dict):  # noqa: A002
+            events.append(f"listen:{url}")
+            listener_started.set()
+            await asyncio.wait_for(stream_started.wait(), timeout=1.0)
+            p = FakePlayer(url, format=format, options=options)
+            created_players.append(p)
+            return p
+
+        class OrderCheckingBackend(FakeNanitBackend):
+            async def start_stream(self, baby, *, rtmps_url=None, reconnect_on_failure=True):
+                events.append(f"start:{rtmps_url}:reconn={reconnect_on_failure}")
+                stream_started.set()
+                return await super().start_stream(baby, rtmps_url=rtmps_url, reconnect_on_failure=reconnect_on_failure)
+
+        http = RouterHttp(handler)
+        backend = OrderCheckingBackend()
+        ms, _, pcs, _, _, logs = self._make_streamer(
+            backend,
+            http,
+            keepalive_interval=0.03,
+            idle_stop_grace=5.0,
+            player_factory=async_local_player,
+            extra_kwargs={
+                "local_rtmp": True,
+                "local_ip_resolver": lambda: "192.168.1.50",
+                "local_port_picker": lambda: 41935,
+                "local_listen_delay": 0.01,
+                "local_player_open_timeout": 1.0,
+                "player_in_thread": False,
+            },
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            self.assertTrue(listener_started.is_set())
+            # Listener started BEFORE camera start_stream!
+            self.assertEqual(events[0], f"listen:rtmp://0.0.0.0:41935/live/{BABY.uid}")
+            self.assertEqual(events[1], f"start:rtmp://192.168.1.50:41935/live/{BABY.uid}:reconn=True")
+            self.assertEqual(len(created_players), 1)
+            self.assertEqual(created_players[0].options["listen"], "1")
+            self.assertEqual(created_players[0].options["timeout"], "1")
+            self.assertTrue(any("(cold, local)" in line and "Monitor session answered in " in line for line in logs))
+            # Ensure no token or secret leaked in timing log
+            self.assertFalse(any("tok" in line for line in logs))
+
+            # Keepalive re-sends the SAME local rtmp:// URL
+            await asyncio.sleep(0.05)
+            keepalives = [c for c in backend.start_calls if not c["reconnect_on_failure"]]
+            self.assertGreaterEqual(len(keepalives), 1)
+            self.assertEqual(keepalives[0]["rtmps_url"], f"rtmp://192.168.1.50:41935/live/{BABY.uid}")
+
+            # Second viewer reuses warm local upstream and logs (warm, local)
+            current_sessions.append(
+                {"id": "s-loc-2", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}
+            )
+            await ms.reconcile_sessions()
+            self.assertTrue(any("(warm, local)" in line for line in logs))
+            self.assertEqual(len(created_players), 1)
+
+            await ms.close_all()
+            self.assertEqual(len(backend.stop_calls), 1)
+            self.assertEqual(backend.stop_calls[0]["rtmps_url"], f"rtmp://192.168.1.50:41935/live/{BABY.uid}")
+
+        asyncio.run(run())
+
+    def test_local_rtmp_timeout_falls_back_to_cloud_and_caches_cooldown(self):
+        current_sessions = [
+            {"id": "s-fb-1", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        opened_urls: list[str] = []
+
+        async def timeout_on_local_player(url: str, *, format: str, options: dict):  # noqa: A002
+            opened_urls.append(url)
+            if options.get("listen") == "1":
+                await asyncio.sleep(5.0)  # camera blocked by firewall -> times out
+            return FakePlayer(url, format=format, options=options)
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, pcs, _, _, logs = self._make_streamer(
+            backend,
+            http,
+            idle_stop_grace=0.0,
+            player_factory=timeout_on_local_player,
+            extra_kwargs={
+                "local_rtmp": True,
+                "local_ip_resolver": lambda: "192.168.1.50",
+                "local_port_picker": lambda: 41936,
+                "local_listen_delay": 0.0,
+                "local_player_open_timeout": 0.06,
+                "local_rtmp_cooldown": 600.0,
+                "player_in_thread": False,
+            },
+        )
+
+        async def run():
+            # Session 1: tries local, times out, stops local push, seamlessly falls back to cloud!
+            await ms.reconcile_sessions()
+            self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
+            self.assertEqual(http.calls_for("/monitors:answer")[0]["body"]["state"], "answered")
+            self.assertEqual(opened_urls, [f"rtmp://0.0.0.0:41936/live/{BABY.uid}", backend.stream_url])
+            self.assertEqual(backend.start_calls[0]["rtmps_url"], f"rtmp://192.168.1.50:41936/live/{BABY.uid}")
+            self.assertIsNone(backend.start_calls[1]["rtmps_url"])
+            self.assertEqual(len(backend.stop_calls), 1)
+            self.assertEqual(backend.stop_calls[0]["rtmps_url"], f"rtmp://192.168.1.50:41936/live/{BABY.uid}")
+            self.assertTrue(any("(cold, cloud)" in line for line in logs))
+
+            # Tear down session 1
+            current_sessions.clear()
+            await ms.reconcile_sessions()
+            self.assertFalse(ms.has_active_streams)
+
+            # Session 2: cooldown is active -> skips local RTMP and goes straight to cloud!
+            opened_urls.clear()
+            backend.start_calls.clear()
+            current_sessions[:] = [
+                {"id": "s-fb-2", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+            ]
+            await ms.reconcile_sessions()
+            self.assertEqual(opened_urls, [backend.stream_url])
+            self.assertEqual(len(backend.start_calls), 1)
+            self.assertIsNone(backend.start_calls[0]["rtmps_url"])
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_local_rtmp_camera_rejection_falls_back_to_cloud_immediately(self):
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {
+                    "sessions": [{"id": "s-rej", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+                    "ice_servers": ICE_SERVERS,
+                })
+            return Resp(200, {"ok": True})
+
+        class RejectLocalBackend(FakeNanitBackend):
+            async def start_stream(self, baby, *, rtmps_url=None, reconnect_on_failure=True):
+                self.start_calls.append({
+                    "baby": baby.uid,
+                    "rtmps_url": rtmps_url,
+                    "reconnect_on_failure": reconnect_on_failure,
+                })
+                if rtmps_url and rtmps_url.startswith("rtmp://"):
+                    return rtmps_url, 400
+                return self.stream_url, 200
+
+        abandoned_players: list[FakePlayer] = []
+
+        def player_factory(url: str, *, format: str, options: dict):  # noqa: A002
+            p = FakePlayer(url, format=format, options=options)
+            if options.get("listen") == "1":
+                abandoned_players.append(p)
+            return p
+
+        http = RouterHttp(handler)
+        backend = RejectLocalBackend()
+        ms, _, _, _, _, _ = self._make_streamer(
+            backend,
+            http,
+            player_factory=player_factory,
+            extra_kwargs={
+                "local_rtmp": True,
+                "local_ip_resolver": lambda: "192.168.1.50",
+                "local_port_picker": lambda: 41937,
+                "local_listen_delay": 0.0,
+                "local_rtmp_cooldown": 600.0,
+                "player_in_thread": False,
+            },
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            await asyncio.sleep(0)
+            self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
+            self.assertEqual(http.calls_for("/monitors:answer")[0]["body"]["state"], "answered")
+            self.assertEqual(len(abandoned_players), 1)
+            self.assertTrue(abandoned_players[0].closed)
+            self.assertGreater(ms._local_rtmp_failed_until, 0.0)
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_app_opened_prewarms_upstream_and_monitor_watch_reuses_warm(self):
+        sessions = [{"id": "s-warm-open", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, n, pcs, players, _, logs = self._make_streamer(backend, http, idle_stop_grace=5.0)
+
+        async def run():
+            need_sync = await bridge.handle_wake("app_opened", n, ms, T0)
+            self.assertTrue(need_sync)
+            await asyncio.sleep(0.03)
+            # Upstream is already warm before monitor_watch even arrives!
+            self.assertTrue(ms.has_active_streams)
+            self.assertEqual(ms.active_session_ids, set())
+            self.assertEqual(len(players), 1)
+            self.assertEqual(len(backend.start_calls), 1)
+
+            # Now user taps live monitor -> reuses warm upstream with zero cold start!
+            need_sync = await bridge.handle_wake("monitor_watch", n, ms, T0 + timedelta(seconds=1))
+            self.assertFalse(need_sync)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(len(backend.start_calls), 1)
+            self.assertEqual(len(http.calls_for("/monitors:answer")), 1)
+            self.assertTrue(any("(warm, cloud)" in line for line in logs))
+            await ms.close_all()
+
+        asyncio.run(run())
+
+    def test_sleeping_baby_keeps_upstream_warm_until_wake(self):
+        current_sessions = [
+            {"id": "s-sleep", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"},
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(current_sessions), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, _, pcs, players, _, _ = self._make_streamer(
+            backend, http, idle_stop_grace=0.05, keepalive_interval=0.03
+        )
+
+        async def run():
+            ms.set_sleeping_babies({BABY.uid})
+            await ms.reconcile_sessions()
+            self.assertTrue(ms.has_active_streams)
+
+            # Viewer leaves while baby is asleep -> PC closes, upstream stays warm past idle_stop_grace!
+            current_sessions.clear()
+            await ms.reconcile_sessions()
+            self.assertTrue(pcs[0].closed)
+            self.assertEqual(ms.active_session_ids, set())
+            await asyncio.sleep(0.10)
+            self.assertTrue(ms.has_active_streams)
+            self.assertFalse(players[0].video.stopped)
+            self.assertEqual(backend.stop_calls, [])
+
+            # Baby wakes up -> normal idle_stop_grace teardown runs!
+            ms.set_sleeping_babies(set())
+            await asyncio.sleep(0.10)
+            self.assertFalse(ms.has_active_streams)
+            self.assertTrue(players[0].video.stopped)
+            self.assertEqual(len(backend.stop_calls), 1)
+
+        asyncio.run(run())
+
+    def test_sync_once_tracks_sleeping_babies_prewarms_on_sleep_and_releases_on_wake(self):
+        feed_events: list[dict] = [
+            {"uid": "e1", "key": "FELL_ASLEEP", "time": (T0 - timedelta(minutes=10)).timestamp()},
+        ]
+
+        class SleepFeedBackend(FakeNanitBackend):
+            def get(self, path: str, params: dict) -> dict:
+                if path.endswith("/events"):
+                    return {"events": list(feed_events)}
+                return super().get(path, params)
+
+        http = RouterHttp(lambda m, p, b, h: Resp(200, {"results": [], "saved": 0, "received": 0}))
+        backend = SleepFeedBackend()
+        state: dict = {}
+        ms, n, _, players, _, _ = self._make_streamer(backend, http, idle_stop_grace=0.05)
+
+        async def run():
+            # Sync 1: baby is asleep -> set_sleeping_babies + prewarm_upstreams!
+            await bridge.sync_once(n, make_client(http), state, {BABY.uid: CHILD}, T0, quiet=True, monitor=ms)
+            await asyncio.sleep(0.03)
+            self.assertEqual(ms.sleeping_babies, {BABY.uid})
+            self.assertTrue(ms.has_active_streams)
+            self.assertEqual(len(players), 1)
+
+            # Still asleep after idle_stop_grace -> stays warm!
+            await asyncio.sleep(0.08)
+            self.assertTrue(ms.has_active_streams)
+            self.assertEqual(backend.stop_calls, [])
+
+            # Sync 2: baby wakes up -> sleeping_babies cleared -> tears down after idle_stop_grace!
+            feed_events.append({"uid": "e2", "key": "WOKE_UP", "time": (T0 + timedelta(minutes=5)).timestamp()})
+            await bridge.sync_once(
+                n, make_client(http), state, {BABY.uid: CHILD}, T0 + timedelta(minutes=6), quiet=True, monitor=ms
+            )
+            self.assertEqual(ms.sleeping_babies, set())
+            await asyncio.sleep(0.10)
+            self.assertFalse(ms.has_active_streams)
+            self.assertEqual(len(backend.stop_calls), 1)
+
+        asyncio.run(run())
+
+    def test_smart_ice_gathering_early_finish_and_grace_window(self):
+        import time as _time
+
+        class StagedIcePC(FakePeerConnection):
+            def __init__(self, ice_servers, *, stages: list[tuple[float, str]]):
+                super().__init__(ice_servers, gather_delay=0.0)
+                self._stages = stages
+
+            async def setLocalDescription(self, desc: FakeSDP) -> None:
+                self.localDescription = FakeSDP(desc.sdp, "answer")
+                self.iceGatheringState = "gathering"
+
+                async def _drip():
+                    for delay, cand_line in self._stages:
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        self.localDescription = FakeSDP(self.localDescription.sdp + cand_line, "answer")
+
+                asyncio.create_task(_drip())
+
+        def make_http():
+            def handler(method, path, body, headers):
+                if path == "/monitors:sessions":
+                    return Resp(200, {
+                        "sessions": [{"id": "s-ice", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],
+                        "ice_servers": ICE_SERVERS,
+                    })
+                return Resp(200, {"ok": True})
+
+            return RouterHttp(handler)
+
+        # Case 1: host + srflx arrives quickly while state stays "gathering" -> finishes immediately (< 0.25s, not 0.75s)
+        http1 = make_http()
+        backend1 = FakeNanitBackend()
+        stages_both = [
+            (0.01, "a=candidate:1 1 udp 2122260223 192.168.1.50 5000 typ host\r\n"),
+            (0.02, "a=candidate:2 1 udp 1686052607 203.0.113.5 5000 typ srflx\r\n"),
+        ]
+        ms1, _, _, _, _, _ = self._make_streamer(
+            backend1,
+            http1,
+            pc_factory=lambda ice: StagedIcePC(ice, stages=stages_both),
+            extra_kwargs={"ice_gather_timeout": 0.75, "ice_first_candidate_grace": 0.20},
+        )
+
+        async def run_case1():
+            t0 = _time.monotonic()
+            await ms1.reconcile_sessions()
+            elapsed = _time.monotonic() - t0
+            self.assertLess(elapsed, 0.25)
+            sdp = http1.calls_for("/monitors:answer")[0]["body"]["answer_sdp"]
+            self.assertIn("typ host", sdp)
+            self.assertIn("typ srflx", sdp)
+            await ms1.close_all()
+
+        asyncio.run(run_case1())
+
+        # Case 2: only host arrives (e.g. STUN blocked) -> finishes after ice_first_candidate_grace (~0.10s, not 0.75s)
+        http2 = make_http()
+        backend2 = FakeNanitBackend()
+        stages_host_only = [
+            (0.0, "a=candidate:1 1 udp 2122260223 192.168.1.50 5000 typ host\r\n"),
+        ]
+        ms2, _, _, _, _, _ = self._make_streamer(
+            backend2,
+            http2,
+            pc_factory=lambda ice: StagedIcePC(ice, stages=stages_host_only),
+            extra_kwargs={"ice_gather_timeout": 0.75, "ice_first_candidate_grace": 0.10},
+        )
+
+        async def run_case2():
+            t0 = _time.monotonic()
+            await ms2.reconcile_sessions()
+            elapsed = _time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.08)
+            self.assertLess(elapsed, 0.35)
+            sdp = http2.calls_for("/monitors:answer")[0]["body"]["answer_sdp"]
+            self.assertIn("typ host", sdp)
+            await ms2.close_all()
+
+        asyncio.run(run_case2())
+
+        # Case 3: no candidates ever arrive -> caps cleanly at ice_gather_timeout
+        http3 = make_http()
+        backend3 = FakeNanitBackend()
+        ms3, _, _, _, _, _ = self._make_streamer(
+            backend3,
+            http3,
+            pc_factory=lambda ice: StagedIcePC(ice, stages=[]),
+            extra_kwargs={"ice_gather_timeout": 0.08, "ice_first_candidate_grace": 0.20},
+        )
+
+        async def run_case3():
+            t0 = _time.monotonic()
+            await ms3.reconcile_sessions()
+            elapsed = _time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.06)
+            self.assertLess(elapsed, 0.30)
+            await ms3.close_all()
+
+        asyncio.run(run_case3())
+
+    @unittest.skipUnless(streamer.HAS_WEBRTC, "aiortc not installed")
+    def test_h264_encoder_forces_first_frame_idr_and_short_gop(self):
+        import av
+        from aiortc.codecs.h264 import H264Encoder
+
+        enc = H264Encoder()
+        idr_frames: list[int] = []
+        for idx in range(25):
+            frame = av.VideoFrame(320, 240, "yuv420p")
+            # Vary pixel data slightly so frames are distinct
+            plane = bytes([idx * 10 % 256]) * (320 * 240)
+            frame.planes[0].update(plane)
+            frame.pts = idx
+            chunks = list(enc._encode_frame(frame, force_keyframe=False))
+            if idx == 0:
+                self.assertEqual(frame.pict_type, av.video.frame.PictureType.I)
+            nal_types = {c[0] & 0x1F for c in chunks if c}
+            if 5 in nal_types:  # H.264 IDR slice
+                idr_frames.append(idx)
+
+        self.assertEqual(enc.codec.gop_size, streamer.H264_KEYINT)
+        self.assertEqual(enc.codec.options, {})  # all x264 options cleanly consumed
+        self.assertIn(0, idr_frames)  # immediate IDR on first frame of new viewer PC
+        # Second IDR arrives within <= H264_KEYINT (20) frames (not x264's default 250)
+        later_idrs = [i for i in idr_frames if i > 0]
+        self.assertTrue(later_idrs)
+        self.assertLessEqual(later_idrs[0], streamer.H264_KEYINT)
+
 
 class NanitCameraWrapperTests(unittest.TestCase):
     def test_camera_snapshot_stream_and_night_vision(self):
@@ -1093,6 +1580,15 @@ class NanitCameraWrapperTests(unittest.TestCase):
 
             await n.stop_stream(BABY, rtmps_url=url)
             self.assertEqual(fake_cam.stopped_urls, [url])
+
+            # Custom local rtmp:// URL passes directly to camera without cloud URL lookup
+            local_url = "rtmp://192.168.1.50:45123/live/b1"
+            fake_cam.start_status = 200
+            url3, status3 = await n.start_stream(BABY, rtmps_url=local_url)
+            self.assertEqual(url3, local_url)
+            self.assertEqual(status3, 200)
+            await n.stop_stream(BABY, rtmps_url=local_url)
+            self.assertEqual(fake_cam.stopped_urls[-1], local_url)
 
         asyncio.run(run())
 
