@@ -10,6 +10,7 @@ import asyncio
 import base64
 import fractions
 import io
+import ipaddress
 import os
 import socket
 import sys
@@ -32,6 +33,7 @@ try:
     from aiortc.codecs import h264 as _aiortc_h264
     from aiortc.codecs import vpx as _aiortc_vpx
     from aiortc.contrib.media import MediaPlayer, MediaRelay
+    from aioice import ice as _aioice_ice
     import av  # noqa: F401
 
     HAS_WEBRTC = True
@@ -43,6 +45,7 @@ except ImportError:
     RTCSessionDescription = None
     _aiortc_h264 = None
     _aiortc_vpx = None
+    _aioice_ice = None
     MediaPlayer = None
     MediaRelay = None
     av = None
@@ -125,6 +128,63 @@ def _configure_high_quality_video() -> None:
 
 
 _configure_high_quality_video()
+
+AIOICE_CANDIDATE_TIMEOUT = 1.2
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_IPV4_LINK_LOCAL_NET = ipaddress.ip_network("169.254.0.0/16")
+_IPV6_ULA_NET = ipaddress.ip_network("fc00::/7")
+_IPV6_LINK_LOCAL_NET = ipaddress.ip_network("fe80::/10")
+
+
+def _filter_ice_addresses(addresses: list[str]) -> list[str]:
+    """Drop VPN/CGNAT (Tailscale 100.64/10) and ULA/link-local addresses when a normal LAN/WAN IPv4 exists.
+
+    aioice runs STUN on every IPv4 host interface and waits up to `timeout` (default 5.0 s)
+    for all of them to finish. A Tailscale CGNAT interface silently drops internet STUN packets,
+    adding a fixed 5.0 s stall to every single WebRTC answer.
+    """
+    if not addresses:
+        return addresses
+    preferred: list[str] = []
+    has_usable_ipv4 = False
+    for raw in addresses:
+        try:
+            addr = ipaddress.ip_address(raw.split("%", 1)[0])
+        except ValueError:
+            continue
+        if addr.version == 4:
+            if addr.is_loopback or addr in _CGNAT_NET or addr in _IPV4_LINK_LOCAL_NET:
+                continue
+            has_usable_ipv4 = True
+            preferred.append(raw)
+        else:
+            if addr.is_loopback or addr in _IPV6_ULA_NET or addr in _IPV6_LINK_LOCAL_NET:
+                continue
+            preferred.append(raw)
+    return preferred if has_usable_ipv4 else addresses
+
+
+def _configure_fast_ice() -> None:
+    """Eliminate aioice's 5-second STUN hang on VPN/Tailscale interfaces and cap candidate gather timeout."""
+    if not HAS_WEBRTC or _aioice_ice is None:
+        return
+    conn_cls = getattr(_aioice_ice, "Connection", None)
+    if conn_cls is None or getattr(conn_cls, "_miara_fast_ice_patched", False):
+        return
+    orig_get_candidates = conn_cls.get_component_candidates
+
+    async def _fast_get_component_candidates(
+        self: Any, component: int, addresses: list[str], timeout: float = 5
+    ):
+        filtered = _filter_ice_addresses(list(addresses))
+        capped_timeout = min(float(timeout), AIOICE_CANDIDATE_TIMEOUT)
+        return await orig_get_candidates(self, component, filtered, timeout=capped_timeout)
+
+    conn_cls.get_component_candidates = _fast_get_component_candidates
+    conn_cls._miara_fast_ice_patched = True
+
+
+_configure_fast_ice()
 
 
 def _prefer_h264_codecs(pc: Any) -> None:
@@ -1274,10 +1334,17 @@ class MonitorStreamer:
         # Keep handled set bounded to IDs still reported by server.
         self._handled_sessions &= all_server_ids
 
-        # Start/answer any newly requested sessions.
-        for session in sessions:
-            if session.get("state") == "requested" and session.get("offer_sdp"):
-                await self._handle_requested_session(session, ice_servers)
+        # Start/answer any newly requested sessions concurrently so a slow session never blocks another.
+        requested = [
+            session
+            for session in sessions
+            if session.get("state") == "requested" and session.get("offer_sdp")
+        ]
+        if requested:
+            await asyncio.gather(
+                *(self._handle_requested_session(session, ice_servers) for session in requested),
+                return_exceptions=True,
+            )
 
     async def reconcile_loop(self) -> None:
         """Periodically reconcile active sessions every `reconcile_interval`s while streaming."""

@@ -1674,5 +1674,22 @@ class NanitCameraWrapperTests(unittest.TestCase):
         self.assertEqual(len(snaps), 1)
 
 
+class FastIceAddressFilterTests(unittest.TestCase):
+    def test_drops_tailscale_cgnat_and_ula_when_lan_ipv4_present(self):
+        addrs = [
+            "fd57:1c3e:983:be0:877:aa2a:2624:a36d",
+            "192.168.86.39",
+            "100.109.0.45",
+            "169.254.12.34",
+            "fd7a:115c:a1e0::cb34:30",
+            "fe80::1",
+        ]
+        self.assertEqual(streamer._filter_ice_addresses(addrs), ["192.168.86.39"])
+
+    def test_keeps_original_when_no_usable_ipv4_exists(self):
+        addrs = ["100.109.0.45", "fd7a:115c:a1e0::cb34:30"]
+        self.assertEqual(streamer._filter_ice_addresses(addrs), addrs)
+
+
 if __name__ == "__main__":
     unittest.main()
