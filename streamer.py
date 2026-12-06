@@ -306,6 +306,7 @@ LOCAL_RTMP_LISTEN_DELAY = 0.08
 LOCAL_RTMP_COOLDOWN = 600.0
 IDLE_STOP_GRACE = 600.0
 UPSTREAM_STALE_FRAME_SECONDS = 4.0
+PC_DISCONNECT_GRACE = 5.0
 
 PLAYER_OPTIONS: dict[str, str] = {
     "rtmp_live": "live",
@@ -316,7 +317,7 @@ PLAYER_OPTIONS: dict[str, str] = {
 }
 
 ACTIVE_SERVER_STATES = frozenset({"requested", "answered", "active", "connected", "connecting"})
-TERMINAL_PC_STATES = frozenset({"failed", "closed", "disconnected"})
+TERMINAL_PC_STATES = frozenset({"failed", "closed"})
 
 
 def video_enabled() -> bool:
@@ -521,6 +522,7 @@ class MonitorStreamer:
         readings_interval: float = STREAM_READINGS_INTERVAL,
         idle_stop_grace: float = IDLE_STOP_GRACE,
         upstream_stale_after: float = UPSTREAM_STALE_FRAME_SECONDS,
+        pc_disconnect_grace: float = PC_DISCONNECT_GRACE,
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
         frame_grabber: Callable[[str], bytes | None] | None = None,
@@ -557,6 +559,7 @@ class MonitorStreamer:
         self.readings_interval = readings_interval
         self.idle_stop_grace = max(0.0, float(idle_stop_grace))
         self.upstream_stale_after = max(0.0, float(upstream_stale_after))
+        self.pc_disconnect_grace = max(0.0, float(pc_disconnect_grace))
         self.snapshot_every = snapshot_every
 
         self._local_rtmp_override = local_rtmp
@@ -1482,29 +1485,68 @@ class MonitorStreamer:
 
                 keyframe_triggered = False
                 terminal_logged = False
+                connected_logged = False
+                disconnect_timer: asyncio.TimerHandle | None = None
+
+                def _cancel_disconnect_timer() -> None:
+                    nonlocal disconnect_timer
+                    if disconnect_timer is not None:
+                        disconnect_timer.cancel()
+                        disconnect_timer = None
+
+                def _on_disconnect_timeout() -> None:
+                    nonlocal disconnect_timer
+                    disconnect_timer = None
+                    if sid not in self._session_to_baby:
+                        return
+                    conn_now = getattr(pc, "connectionState", None)
+                    ice_now = getattr(pc, "iceConnectionState", None)
+                    if conn_now == "connected" or ice_now in ("connected", "completed"):
+                        return
+                    self.out(f"Monitor WebRTC disconnect grace expired (conn={conn_now}, ice={ice_now})")
+                    asyncio.ensure_future(self.close_session(sid))
 
                 def _on_state_change() -> None:
-                    nonlocal keyframe_triggered, terminal_logged
+                    nonlocal keyframe_triggered, terminal_logged, connected_logged, disconnect_timer
                     conn = getattr(pc, "connectionState", None)
                     ice = getattr(pc, "iceConnectionState", None)
                     if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
+                        _cancel_disconnect_timer()
                         if not terminal_logged and (conn == "failed" or ice == "failed"):
                             terminal_logged = True
                             self.out(f"Monitor WebRTC failed (conn={conn}, ice={ice})")
                         asyncio.ensure_future(self.close_session(sid))
                         return
-                    if not keyframe_triggered and (conn == "connected" or ice in ("connected", "completed")):
-                        keyframe_triggered = True
-                        _request_pc_keyframes(pc)
+                    if conn == "disconnected" or ice == "disconnected":
+                        if self.pc_disconnect_grace <= 0:
+                            asyncio.ensure_future(self.close_session(sid))
+                            return
+                        if disconnect_timer is None:
+                            try:
+                                disconnect_timer = asyncio.get_running_loop().call_later(
+                                    self.pc_disconnect_grace, _on_disconnect_timeout
+                                )
+                            except RuntimeError:
+                                asyncio.ensure_future(self.close_session(sid))
+                        return
+                    if conn == "connected" or ice in ("connected", "completed"):
+                        recovered = disconnect_timer is not None
+                        _cancel_disconnect_timer()
+                        if not connected_logged:
+                            connected_logged = True
+                            self.out(f"Monitor WebRTC connected in {time.monotonic() - started_at:.2f}s")
+                        if not keyframe_triggered or recovered:
+                            keyframe_triggered = True
+                            _request_pc_keyframes(pc)
 
-                        def _followup_keyframe() -> None:
-                            if getattr(pc, "connectionState", None) not in TERMINAL_PC_STATES:
-                                _request_pc_keyframes(pc)
+                            def _followup_keyframe() -> None:
+                                if getattr(pc, "connectionState", None) not in TERMINAL_PC_STATES:
+                                    _request_pc_keyframes(pc)
 
-                        try:
-                            asyncio.get_running_loop().call_later(0.25, _followup_keyframe)
-                        except RuntimeError:
-                            pass
+                            try:
+                                asyncio.get_running_loop().call_later(0.25, _followup_keyframe)
+                            except RuntimeError:
+                                pass
 
                 if hasattr(pc, "on"):
                     pc.on("icegatheringstatechange", _on_ice_gathering)
