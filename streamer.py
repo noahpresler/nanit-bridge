@@ -11,6 +11,7 @@ import base64
 import fractions
 import io
 import os
+import socket
 import sys
 import time
 import uuid
@@ -51,6 +52,8 @@ except ImportError:
 H264_DEFAULT_BITRATE = 4_000_000
 H264_MIN_BITRATE = 1_500_000
 H264_MAX_BITRATE = 8_000_000
+H264_KEYINT = 20
+H264_MIN_KEYINT = 10
 VP8_DEFAULT_BITRATE = 3_000_000
 VP8_MIN_BITRATE = 1_000_000
 VP8_MAX_BITRATE = 6_000_000
@@ -87,7 +90,8 @@ def _configure_high_quality_video() -> None:
             ):
                 self.reset()
 
-            if force_keyframe:
+            is_first_frame = self.codec is None
+            if force_keyframe or is_first_frame:
                 frame.pict_type = av.video.frame.PictureType.I
             else:
                 frame.pict_type = av.video.frame.PictureType.NONE
@@ -100,10 +104,12 @@ def _configure_high_quality_video() -> None:
                 self.codec.pix_fmt = "yuv420p"
                 self.codec.framerate = fractions.Fraction(max_fps, 1)
                 self.codec.time_base = fractions.Fraction(1, max_fps)
+                self.codec.gop_size = H264_KEYINT
                 self.codec.options = {
                     "level": "41",
                     "preset": "veryfast",
                     "tune": "zerolatency",
+                    "x264-params": f"keyint={H264_KEYINT}:min-keyint={H264_MIN_KEYINT}",
                 }
                 self.codec.profile = "Baseline"
 
@@ -184,9 +190,14 @@ SNAPSHOT_EVERY = timedelta(minutes=5)
 RECONCILE_INTERVAL = 10.0
 KEEPALIVE_INTERVAL = 25.0
 STREAM_READINGS_INTERVAL = 60.0
-ICE_GATHER_TIMEOUT = 1.0
+ICE_GATHER_TIMEOUT = 0.75
+ICE_FIRST_CANDIDATE_GRACE = 0.20
+ICE_POLL_INTERVAL = 0.02
 PLAYER_OPEN_TIMEOUT = 15.0
-IDLE_STOP_GRACE = 90.0
+LOCAL_PLAYER_OPEN_TIMEOUT = 4.0
+LOCAL_RTMP_LISTEN_DELAY = 0.08
+LOCAL_RTMP_COOLDOWN = 600.0
+IDLE_STOP_GRACE = 600.0
 
 PLAYER_OPTIONS: dict[str, str] = {
     "rtmp_live": "live",
@@ -207,6 +218,63 @@ def video_enabled() -> bool:
     if os.environ.get("VERCEL"):
         return False
     return HAS_WEBRTC
+
+
+def _detect_lan_ip() -> str | None:
+    """Detect the host's LAN IPv4 address for direct camera -> bridge RTMP push.
+
+    Respects `NANIT_LOCAL_RTMP_IP` override; returns `None` when disabled via
+    `NANIT_LOCAL_RTMP=0` or `VERCEL`, or when no routable LAN address is available.
+    """
+    if os.environ.get("NANIT_LOCAL_RTMP", "1") == "0" or os.environ.get("VERCEL"):
+        return None
+    override = os.environ.get("NANIT_LOCAL_RTMP_IP", "").strip()
+    if override:
+        return override
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    if not ip or ip.startswith("127.") or ip == "0.0.0.0":
+        return None
+    return ip
+
+
+def _pick_free_tcp_port() -> int:
+    """Return `NANIT_LOCAL_RTMP_PORT` if configured, else an available ephemeral TCP port on 0.0.0.0."""
+    raw = os.environ.get("NANIT_LOCAL_RTMP_PORT", "").strip()
+    if raw:
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("0.0.0.0", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def _sdp_candidate_types(sdp: str | None) -> set[str]:
+    """Return ICE candidate types ('host', 'srflx', 'relay', ...) present in an SDP string."""
+    if not sdp:
+        return set()
+    types: set[str] = set()
+    for line in sdp.splitlines():
+        if line.startswith("a=candidate:"):
+            parts = line.split()
+            for idx, tok in enumerate(parts):
+                if tok == "typ" and idx + 1 < len(parts):
+                    types.add(parts[idx + 1].lower())
+                    break
+    return types
 
 
 def detect_image_content_type(data: bytes) -> str:
@@ -310,6 +378,7 @@ class _Upstream:
     idle_since: float | None = None
     stop_task: asyncio.Task | None = None
     owns_push: bool = True
+    is_local: bool = False
 
 
 class MonitorStreamer:
@@ -329,6 +398,7 @@ class MonitorStreamer:
         relay_factory: Callable[[], Any] | None = None,
         sdp_factory: Callable[[str, str], Any] | None = None,
         ice_gather_timeout: float = ICE_GATHER_TIMEOUT,
+        ice_first_candidate_grace: float = ICE_FIRST_CANDIDATE_GRACE,
         reconcile_interval: float = RECONCILE_INTERVAL,
         keepalive_interval: float = KEEPALIVE_INTERVAL,
         readings_interval: float = STREAM_READINGS_INTERVAL,
@@ -336,6 +406,12 @@ class MonitorStreamer:
         snapshot_every: timedelta = SNAPSHOT_EVERY,
         player_in_thread: bool | None = None,
         frame_grabber: Callable[[str], bytes | None] | None = None,
+        local_rtmp: bool | None = None,
+        local_ip_resolver: Callable[[], str | None] | None = None,
+        local_port_picker: Callable[[], int] | None = None,
+        local_listen_delay: float = LOCAL_RTMP_LISTEN_DELAY,
+        local_player_open_timeout: float = LOCAL_PLAYER_OPEN_TIMEOUT,
+        local_rtmp_cooldown: float = LOCAL_RTMP_COOLDOWN,
     ):
         self.nanit = nanit_client
         self.client = client
@@ -355,11 +431,20 @@ class MonitorStreamer:
         self._frame_grabber = frame_grabber or _default_frame_grabber
 
         self.ice_gather_timeout = ice_gather_timeout
+        self.ice_first_candidate_grace = max(0.0, float(ice_first_candidate_grace))
         self.reconcile_interval = reconcile_interval
         self.keepalive_interval = keepalive_interval
         self.readings_interval = readings_interval
         self.idle_stop_grace = max(0.0, float(idle_stop_grace))
         self.snapshot_every = snapshot_every
+
+        self._local_rtmp_override = local_rtmp
+        self._local_ip_resolver = local_ip_resolver or _detect_lan_ip
+        self._local_port_picker = local_port_picker or _pick_free_tcp_port
+        self.local_listen_delay = max(0.0, float(local_listen_delay))
+        self.local_player_open_timeout = max(0.05, float(local_player_open_timeout))
+        self.local_rtmp_cooldown = max(0.0, float(local_rtmp_cooldown))
+        self._local_rtmp_failed_until: float = 0.0
 
         self.disabled = False
         self.disabled_reason: str | None = None
@@ -368,6 +453,7 @@ class MonitorStreamer:
 
         self._babies: dict[str, nanit.Baby] = {}
         self._babies_by_child: dict[str, nanit.Baby] = {}
+        self._sleeping_babies: set[str] = set()
         self._last_snapshot_at: dict[str, datetime] = {}
         self._last_night_vision: dict[str, bool | None] = {}
 
@@ -395,6 +481,49 @@ class MonitorStreamer:
     @property
     def active_session_ids(self) -> set[str]:
         return set(self._session_to_baby.keys())
+
+    @property
+    def sleeping_babies(self) -> set[str]:
+        return set(self._sleeping_babies)
+
+    @property
+    def local_rtmp_enabled(self) -> bool:
+        if os.environ.get("NANIT_LOCAL_RTMP", "1") == "0" or os.environ.get("VERCEL"):
+            return False
+        if self._local_rtmp_override is not None:
+            return bool(self._local_rtmp_override)
+        return not self._has_custom_webrtc
+
+    def _can_try_local_rtmp(self) -> bool:
+        if not self.local_rtmp_enabled:
+            return False
+        return time.monotonic() >= self._local_rtmp_failed_until
+
+    def set_sleeping_babies(self, baby_uids: set[str]) -> None:
+        """Track which babies currently have an open sleep so warm upstreams stay alive while asleep."""
+        new_sleeping = {uid for uid in (baby_uids or ()) if uid}
+        woke_up = self._sleeping_babies - new_sleeping
+        self._sleeping_babies = new_sleeping
+
+        for baby_uid in new_sleeping:
+            upstream = self._upstreams.get(baby_uid)
+            if upstream is not None and upstream.stop_task is not None and not upstream.stop_task.done():
+                upstream.stop_task.cancel()
+                upstream.stop_task = None
+
+        for baby_uid in woke_up:
+            upstream = self._upstreams.get(baby_uid)
+            if upstream is not None and not upstream.sessions and not self._has_in_flight_for(baby_uid):
+                upstream.idle_since = time.monotonic()
+                if upstream.stop_task is None or upstream.stop_task.done():
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop = None
+                    if loop is not None:
+                        upstream.stop_task = loop.create_task(
+                            self._delayed_stop_upstream(baby_uid, upstream)
+                        )
 
     def _has_in_flight_for(self, baby_uid: str) -> bool:
         return baby_uid in self._in_flight_sessions.values()
@@ -548,6 +677,8 @@ class MonitorStreamer:
             return None
         existing = self._upstreams.get(baby.uid)
         if existing is not None:
+            if existing.is_local:
+                return None
             try:
                 return await asyncio.to_thread(self._frame_grabber, existing.rtmps_url)
             except Exception:
@@ -560,6 +691,8 @@ class MonitorStreamer:
                 return None
             existing = self._upstreams.get(baby.uid)
             if existing is not None:
+                if existing.is_local:
+                    return None
                 try:
                     return await asyncio.to_thread(self._frame_grabber, existing.rtmps_url)
                 except Exception:
@@ -673,23 +806,227 @@ class MonitorStreamer:
             return False
 
     async def _wait_for_ice_gathering(self, pc: Any, done: asyncio.Event) -> None:
-        if getattr(pc, "iceGatheringState", "complete") == "complete":
+        if getattr(pc, "iceGatheringState", "complete") == "complete" or done.is_set():
             return
-        try:
-            await asyncio.wait_for(done.wait(), timeout=self.ice_gather_timeout)
-        except asyncio.TimeoutError:
-            pass
+
+        def _candidate_types() -> set[str]:
+            local_desc = getattr(pc, "localDescription", None)
+            return _sdp_candidate_types(getattr(local_desc, "sdp", None))
+
+        types = _candidate_types()
+        if "host" in types and ("srflx" in types or "relay" in types):
+            return
+
+        deadline = time.monotonic() + self.ice_gather_timeout
+        host_seen_at: float | None = time.monotonic() if "host" in types else None
+
+        while True:
+            if getattr(pc, "iceGatheringState", "complete") == "complete" or done.is_set():
+                return
+            types = _candidate_types()
+            if "host" in types and ("srflx" in types or "relay" in types):
+                return
+            now = time.monotonic()
+            if "host" in types:
+                if host_seen_at is None:
+                    host_seen_at = now
+                effective_deadline = min(deadline, host_seen_at + self.ice_first_candidate_grace)
+            else:
+                effective_deadline = deadline
+            remaining = effective_deadline - now
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(done.wait(), timeout=min(remaining, ICE_POLL_INTERVAL))
+                return
+            except asyncio.TimeoutError:
+                continue
+
+    async def _invoke_player(self, url: str, options: dict[str, str]) -> Any:
+        if self._player_in_thread:
+            return await asyncio.to_thread(self._player_factory, url, format="flv", options=options)
+        res = self._player_factory(url, format="flv", options=options)
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
 
     async def _open_player(self, rtmps_url: str) -> Any:
-        if self._player_in_thread:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._player_factory, rtmps_url, format="flv", options=dict(PLAYER_OPTIONS)),
-                timeout=PLAYER_OPEN_TIMEOUT,
-            )
-        res = self._player_factory(rtmps_url, format="flv", options=dict(PLAYER_OPTIONS))
-        if asyncio.iscoroutine(res):
-            return await asyncio.wait_for(res, timeout=PLAYER_OPEN_TIMEOUT)
-        return res
+        return await asyncio.wait_for(
+            self._invoke_player(rtmps_url, dict(PLAYER_OPTIONS)),
+            timeout=PLAYER_OPEN_TIMEOUT,
+        )
+
+    async def _try_open_local_rtmp(self, baby: nanit.Baby) -> tuple[str, Any] | None:
+        """Try direct LAN RTMP push from camera to a local listener; return `(push_url, player)` or None."""
+        if not self._can_try_local_rtmp():
+            return None
+        lan_ip = self._local_ip_resolver()
+        if not lan_ip:
+            return None
+        try:
+            port = self._local_port_picker()
+        except OSError:
+            self._local_rtmp_failed_until = time.monotonic() + self.local_rtmp_cooldown
+            return None
+
+        listen_url = f"rtmp://0.0.0.0:{port}/live/{baby.uid}"
+        push_url = f"rtmp://{lan_ip}:{port}/live/{baby.uid}"
+        timeout_opt = str(max(1, int(round(self.local_player_open_timeout))))
+        local_options = {**PLAYER_OPTIONS, "listen": "1", "timeout": timeout_opt}
+
+        def _cleanup_abandoned(task: asyncio.Task) -> None:
+            if task.cancelled():
+                return
+            try:
+                player = task.result()
+            except Exception:
+                return
+            _stop_player(player)
+
+        player_task = asyncio.create_task(self._invoke_player(listen_url, local_options))
+        # Give FFmpeg listener a moment to bind TCP socket before telling the camera to push.
+        await asyncio.sleep(self.local_listen_delay)
+
+        if player_task.done():
+            try:
+                player_task.result()
+            except Exception:
+                self._local_rtmp_failed_until = time.monotonic() + self.local_rtmp_cooldown
+                return None
+
+        try:
+            url, status = await self.nanit.start_stream(baby, rtmps_url=push_url)
+        except Exception:
+            url, status = None, None
+
+        if not url or (status is not None and status != 200):
+            player_task.add_done_callback(_cleanup_abandoned)
+            if not player_task.done():
+                player_task.cancel()
+            self._local_rtmp_failed_until = time.monotonic() + self.local_rtmp_cooldown
+            return None
+
+        try:
+            player = await asyncio.wait_for(player_task, timeout=self.local_player_open_timeout)
+            if getattr(player, "video", None) is None and getattr(player, "audio", None) is None:
+                _stop_player(player)
+                raise RuntimeError("Local Nanit stream has no media tracks")
+            return push_url, player
+        except Exception:
+            player_task.add_done_callback(_cleanup_abandoned)
+            if not player_task.done():
+                player_task.cancel()
+            self._local_rtmp_failed_until = time.monotonic() + self.local_rtmp_cooldown
+            try:
+                await self.nanit.stop_stream(baby, rtmps_url=push_url)
+            except Exception:
+                pass
+            return None
+
+    async def _open_upstream(
+        self, baby: nanit.Baby, child_id: str
+    ) -> tuple[_Upstream | None, str | None, str | None]:
+        """Open an upstream (local LAN RTMP with automatic cloud fallback). Caller holds baby lock."""
+        rtmps_url: str | None = None
+        player: Any = None
+        owns_push = True
+        is_local = False
+
+        local_result = await self._try_open_local_rtmp(baby)
+        if local_result is not None:
+            rtmps_url, player = local_result
+            owns_push = True
+            is_local = True
+        else:
+            rtmps_url, status = await self.nanit.start_stream(baby)
+            is_stream_limit = status == nanit.STREAM_LIMIT_STATUS
+            if is_stream_limit and not rtmps_url:
+                return None, "busy", "stream_limit"
+            if not is_stream_limit and (not rtmps_url or (status is not None and status != 200)):
+                if status in (404, 503):
+                    return None, "offline", "camera_off"
+                if not rtmps_url:
+                    return None, "offline", "offline"
+                return None, "failed", "failed"
+
+            owns_push = not is_stream_limit
+            try:
+                player = await self._open_player(rtmps_url)
+                if getattr(player, "video", None) is None and getattr(player, "audio", None) is None:
+                    _stop_player(player)
+                    raise RuntimeError("Nanit stream has no media tracks")
+            except Exception as exc:
+                self.out(f"Monitor couldn't open Nanit stream: {exc}")
+                if owns_push:
+                    await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
+                if is_stream_limit:
+                    return None, "busy", "stream_limit"
+                return None, "failed", "failed"
+
+        relay = self._relay_factory()
+        upstream = _Upstream(
+            baby=baby,
+            child_id=child_id,
+            rtmps_url=rtmps_url,
+            player=player,
+            relay=relay,
+            owns_push=owns_push,
+            is_local=is_local,
+        )
+        self._upstreams[baby.uid] = upstream
+        self._streaming_event.set()
+        upstream.keepalive_task = asyncio.create_task(self._keepalive_loop(baby.uid))
+        upstream.readings_task = asyncio.create_task(self._readings_loop(baby.uid))
+        return upstream, None, None
+
+    async def prewarm_upstreams(self, baby_uids: set[str] | None = None) -> int:
+        """Ensure an upstream is open and warm for target babies without blocking callers or fighting active streams."""
+        if not self.video_capable or self.disabled:
+            return 0
+        pairs = self._mapped_pairs()
+        if baby_uids is not None:
+            pairs = [(b, cid) for b, cid in pairs if b.uid in baby_uids]
+        if not pairs:
+            return 0
+
+        async def _prewarm_one(baby: nanit.Baby, child_id: str) -> bool:
+            if not baby.camera_uid or self._has_in_flight_for(baby.uid):
+                return False
+            lock = self._lock_for(baby.uid)
+            if lock.locked():
+                return False
+            async with lock:
+                if self._has_in_flight_for(baby.uid):
+                    return False
+                existing = self._upstreams.get(baby.uid)
+                if existing is not None:
+                    video_track = getattr(existing.player, "video", None)
+                    if video_track is not None and getattr(video_track, "readyState", "live") == "ended":
+                        await self._teardown_upstream(baby.uid, existing)
+                    else:
+                        if not existing.sessions and baby.uid not in self._sleeping_babies and self.idle_stop_grace > 0:
+                            if existing.stop_task is not None and not existing.stop_task.done():
+                                existing.stop_task.cancel()
+                            existing.idle_since = time.monotonic()
+                            existing.stop_task = asyncio.create_task(
+                                self._delayed_stop_upstream(baby.uid, existing)
+                            )
+                        return True
+                upstream, _, _ = await self._open_upstream(baby, child_id)
+                if upstream is None:
+                    return False
+                upstream.idle_since = time.monotonic()
+                if not upstream.sessions and baby.uid not in self._sleeping_babies and self.idle_stop_grace > 0:
+                    upstream.stop_task = asyncio.create_task(
+                        self._delayed_stop_upstream(baby.uid, upstream)
+                    )
+                return True
+
+        results = await asyncio.gather(
+            *(_prewarm_one(baby, child_id) for baby, child_id in pairs),
+            return_exceptions=True,
+        )
+        return sum(1 for r in results if r is True)
 
     async def _keepalive_loop(self, baby_uid: str) -> None:
         try:
@@ -748,6 +1085,7 @@ class MonitorStreamer:
             await self._post_answer(sid, "offline", error_code="offline")
             return
 
+        started_at = time.monotonic()
         self._in_flight_sessions[sid] = baby.uid
         try:
             async with self._lock_for(baby.uid):
@@ -769,53 +1107,13 @@ class MonitorStreamer:
                         await self._teardown_upstream(baby.uid, upstream)
                         upstream = None
 
+                was_warm = upstream is not None
                 if upstream is None:
-                    rtmps_url, status = await self.nanit.start_stream(baby)
-                    is_stream_limit = status == nanit.STREAM_LIMIT_STATUS
-                    if is_stream_limit and not rtmps_url:
+                    upstream, err_state, err_code = await self._open_upstream(baby, child_id)
+                    if upstream is None:
                         self._handled_sessions.add(sid)
-                        await self._post_answer(sid, "busy", error_code="stream_limit")
+                        await self._post_answer(sid, err_state or "failed", error_code=err_code or "failed")
                         return
-                    if not is_stream_limit and (not rtmps_url or (status is not None and status != 200)):
-                        self._handled_sessions.add(sid)
-                        if status in (404, 503):
-                            await self._post_answer(sid, "offline", error_code="camera_off")
-                        elif not rtmps_url:
-                            await self._post_answer(sid, "offline", error_code="offline")
-                        else:
-                            await self._post_answer(sid, "failed", error_code="failed")
-                        return
-
-                    owns_push = not is_stream_limit
-                    try:
-                        player = await self._open_player(rtmps_url)
-                        if getattr(player, "video", None) is None and getattr(player, "audio", None) is None:
-                            _stop_player(player)
-                            raise RuntimeError("Nanit stream has no media tracks")
-                    except Exception as exc:
-                        self.out(f"Monitor couldn't open Nanit stream: {exc}")
-                        if owns_push:
-                            await self.nanit.stop_stream(baby, rtmps_url=rtmps_url)
-                        self._handled_sessions.add(sid)
-                        if is_stream_limit:
-                            await self._post_answer(sid, "busy", error_code="stream_limit")
-                        else:
-                            await self._post_answer(sid, "failed", error_code="failed")
-                        return
-
-                    relay = self._relay_factory()
-                    upstream = _Upstream(
-                        baby=baby,
-                        child_id=child_id,
-                        rtmps_url=rtmps_url,
-                        player=player,
-                        relay=relay,
-                        owns_push=owns_push,
-                    )
-                    self._upstreams[baby.uid] = upstream
-                    self._streaming_event.set()
-                    upstream.keepalive_task = asyncio.create_task(self._keepalive_loop(baby.uid))
-                    upstream.readings_task = asyncio.create_task(self._readings_loop(baby.uid))
 
                 pc = self._pc_factory(ice_servers)
                 upstream.sessions[sid] = pc
@@ -862,6 +1160,10 @@ class MonitorStreamer:
                     posted = await self._post_answer(sid, "answered", answer_sdp=answer_sdp)
                     if not posted:
                         raise RuntimeError("Failed to post answer")
+                    elapsed = time.monotonic() - started_at
+                    warm_label = "warm" if was_warm else "cold"
+                    transport_label = "local" if upstream.is_local else "cloud"
+                    self.out(f"Monitor session answered in {elapsed:.2f}s ({warm_label}, {transport_label})")
                 except Exception as exc:
                     self.out(f"Monitor WebRTC setup failed for session {sid}: {exc}")
                     # Release lock before calling close_session (which acquires it)
@@ -880,10 +1182,11 @@ class MonitorStreamer:
     async def _delayed_stop_upstream(self, baby_uid: str, upstream: _Upstream) -> None:
         """Keep upstream warm for `idle_stop_grace` seconds after the last viewer leaves."""
         try:
-            await asyncio.sleep(self.idle_stop_grace)
+            if self.idle_stop_grace > 0:
+                await asyncio.sleep(self.idle_stop_grace)
             async with self._lock_for(baby_uid):
                 current = self._upstreams.get(baby_uid)
-                if current is not upstream or current.sessions:
+                if current is not upstream or current.sessions or baby_uid in self._sleeping_babies:
                     return
                 await self._teardown_upstream(baby_uid, upstream)
         except asyncio.CancelledError:
@@ -932,7 +1235,9 @@ class MonitorStreamer:
                 except Exception:
                     pass
             if not upstream.sessions:
-                if self.idle_stop_grace <= 0:
+                if baby_uid in self._sleeping_babies:
+                    upstream.idle_since = time.monotonic()
+                elif self.idle_stop_grace <= 0:
                     await self._teardown_upstream(baby_uid, upstream)
                 else:
                     upstream.idle_since = time.monotonic()
