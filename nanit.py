@@ -15,8 +15,9 @@ import logging
 import os
 import stat
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import store
 
@@ -117,7 +118,14 @@ class Nanit:
         self._client = None
         self._cameras: dict[str, Any] = {}
         self._camera_locks: dict[str, asyncio.Lock] = {}
+        self._camera_unsubs: dict[str, Callable[[], None]] = {}
         self._night_vision: dict[str, bool] = {}
+        self._motion_alert_active: dict[str, bool] = {}
+        self._on_motion: Callable[[str, datetime], None] | None = None
+
+    def set_motion_callback(self, callback: Callable[[str, datetime], None] | None) -> None:
+        """Register a callback invoked on real-time camera motion_alert transitions (`(baby_uid, utc_time)`)."""
+        self._on_motion = callback
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -137,6 +145,12 @@ class Nanit:
         return self
 
     async def __aexit__(self, *exc) -> None:
+        for unsub in self._camera_unsubs.values():
+            try:
+                unsub()
+            except Exception:
+                pass
+        self._camera_unsubs.clear()
         for cam in self._cameras.values():
             try:
                 await cam.async_stop()
@@ -223,7 +237,43 @@ class Nanit:
                 cam = self._client.camera(baby.camera_uid, baby.uid, prefer_local=bool(local_ip), local_ip=local_ip)
                 await asyncio.wait_for(cam.async_start(), 30)
                 self._cameras[baby.camera_uid] = cam
+                self._subscribe_camera_motion(baby, cam)
             return cam
+
+    def _subscribe_camera_motion(self, baby: Baby, cam: Any) -> None:
+        """Listen on the open camera WebSocket for real-time motion_alert transitions."""
+        subscribe = getattr(cam, "subscribe", None)
+        if not callable(subscribe) or baby.camera_uid in self._camera_unsubs:
+            return
+        try:
+            from aionanit import CameraEventKind
+        except Exception:
+            CameraEventKind = None
+
+        def _handle_event(event: Any) -> None:
+            if CameraEventKind is not None and getattr(event, "kind", None) != CameraEventKind.SENSOR_UPDATE:
+                return
+            sensors = getattr(getattr(cam, "state", None), "sensors", None)
+            if sensors is None:
+                return
+            night = getattr(sensors, "night", getattr(sensors, "is_night", None))
+            if isinstance(night, bool):
+                self._night_vision[baby.uid] = night
+            motion = bool(getattr(sensors, "motion_alert", False))
+            was_active = self._motion_alert_active.get(baby.uid, False)
+            self._motion_alert_active[baby.uid] = motion
+            if motion and not was_active and self._on_motion is not None:
+                try:
+                    self._on_motion(baby.uid, datetime.now(timezone.utc))
+                except Exception:
+                    pass
+
+        try:
+            unsub = subscribe(_handle_event)
+            if callable(unsub):
+                self._camera_unsubs[baby.camera_uid] = unsub
+        except Exception:
+            pass
 
     async def warm_camera(self, baby: Baby) -> bool:
         """Pre-connect the camera's control WebSocket so live streaming starts without handshake delay."""
