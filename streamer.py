@@ -446,6 +446,26 @@ def _stop_player(player: Any) -> None:
             pass
 
 
+def _filter_host_candidates_only(sdp: str) -> str:
+    """Keep only `typ host` ICE candidate lines in an SDP payload (for local-only sessions)."""
+    if not sdp:
+        return sdp
+    sep = "\r\n" if "\r\n" in sdp else "\n"
+    out: list[str] = []
+    for line in sdp.split(sep):
+        if line.startswith("a=candidate:"):
+            tokens = line.split()
+            try:
+                typ_idx = tokens.index("typ")
+                is_host = typ_idx + 1 < len(tokens) and tokens[typ_idx + 1].lower() == "host"
+            except ValueError:
+                is_host = False
+            if not is_host:
+                continue
+        out.append(line)
+    return sep.join(out)
+
+
 def _default_pc_factory(ice_servers: list[dict]) -> Any:
     servers = []
     for entry in ice_servers or []:
@@ -1473,7 +1493,16 @@ class MonitorStreamer:
                         await self._post_answer(sid, err_state or "failed", error_code=err_code or "failed")
                         return
 
-                pc = self._pc_factory(ice_servers)
+                local_only = bool(session.get("local_only"))
+                per_session_ice = session.get("ice_servers")
+                if local_only:
+                    session_ice: list[dict] = []
+                elif isinstance(per_session_ice, list):
+                    session_ice = per_session_ice
+                else:
+                    session_ice = ice_servers
+
+                pc = self._pc_factory(session_ice)
                 upstream.sessions[sid] = pc
                 self._session_to_baby[sid] = baby.uid
 
@@ -1562,7 +1591,8 @@ class MonitorStreamer:
                     if audio_track is not None:
                         pc.addTrack(_subscribe_unbuffered(upstream.relay, audio_track))
 
-                    offer = self._sdp_factory(offer_sdp, "offer")
+                    effective_offer_sdp = _filter_host_candidates_only(offer_sdp) if local_only else offer_sdp
+                    offer = self._sdp_factory(effective_offer_sdp, "offer")
                     await pc.setRemoteDescription(offer)
                     answer = await pc.createAnswer()
                     await pc.setLocalDescription(answer)
@@ -1572,6 +1602,8 @@ class MonitorStreamer:
                     answer_sdp = getattr(local_desc, "sdp", None)
                     if not answer_sdp:
                         raise RuntimeError("Missing local SDP answer")
+                    if local_only:
+                        answer_sdp = _filter_host_candidates_only(answer_sdp)
 
                     self._handled_sessions.add(sid)
                     posted = await self._post_answer(sid, "answered", answer_sdp=answer_sdp)

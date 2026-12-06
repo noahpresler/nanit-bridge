@@ -2254,6 +2254,88 @@ class CribPresenceTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_local_only_session_uses_empty_ice_and_host_only_sdp(self):
+        raw_sdp = (
+            "v=0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=candidate:1 1 udp 2122260223 192.168.1.50 51000 typ host\r\n"
+            "a=candidate:2 1 udp 1686052607 198.51.100.10 51001 typ srflx raddr 192.168.1.50 rport 51000\r\n"
+            "a=candidate:3 1 udp 41885439 203.0.113.5 3478 typ relay raddr 198.51.100.10 rport 51001\r\n"
+        )
+        filtered = streamer._filter_host_candidates_only(raw_sdp)
+        self.assertIn("typ host", filtered)
+        self.assertNotIn("typ srflx", filtered)
+        self.assertNotIn("typ relay", filtered)
+
+        seen_ice: list[list[dict]] = []
+        seen_offers: list[str] = []
+
+        class HostRelayPC(FakePeerConnection):
+            def __init__(self, ice_servers):
+                super().__init__(ice_servers)
+                seen_ice.append(list(ice_servers))
+
+            async def setRemoteDescription(self, desc):
+                seen_offers.append(desc.sdp)
+                await super().setRemoteDescription(desc)
+
+            async def createAnswer(self):
+                return FakeSDP(raw_sdp, "answer")
+
+        sessions_payload = {
+            "sessions": [
+                {
+                    "id": "sess-local",
+                    "child_id": CHILD,
+                    "state": "requested",
+                    "offer_sdp": raw_sdp,
+                    "local_only": True,
+                    "ice_servers": [],
+                },
+                {
+                    "id": "sess-always",
+                    "child_id": CHILD,
+                    "state": "requested",
+                    "offer_sdp": raw_sdp,
+                    "local_only": False,
+                    "ice_servers": [{"urls": ["turn:turn.example:3478"]}],
+                },
+            ],
+            "ice_servers": [{"urls": ["turn:turn.example:3478"]}],
+        }
+        http = RouterHttp(lambda m, p, b, h: Resp(200, sessions_payload) if p.endswith("/monitors:sessions") else Resp(200, {}))
+        backend = FakeNanitBackend()
+        n = nanit.Nanit(rest=backend)
+        ms = streamer.MonitorStreamer(
+            n,
+            make_client(http),
+            {BABY.uid: CHILD},
+            state={},
+            pc_factory=HostRelayPC,
+            player_factory=lambda u, **kw: FakePlayer(u, **kw),
+            relay_factory=FakeRelay,
+            sdp_factory=FakeSDP,
+            idle_stop_grace=0.0,
+        )
+        ms.set_babies([BABY])
+
+        async def run():
+            await ms.reconcile_sessions()
+            answers = {c["body"]["session_id"]: c["body"]["answer_sdp"] for c in http.calls_for("/monitors:answer")}
+            self.assertIn("sess-local", answers)
+            self.assertIn("sess-always", answers)
+            self.assertEqual(seen_ice[0], [])
+            self.assertEqual(seen_ice[1], [{"urls": ["turn:turn.example:3478"]}])
+            self.assertNotIn("typ relay", seen_offers[0])
+            self.assertNotIn("typ srflx", seen_offers[0])
+            self.assertIn("typ host", seen_offers[0])
+            self.assertNotIn("typ relay", answers["sess-local"])
+            self.assertIn("typ host", answers["sess-local"])
+            self.assertIn("typ relay", answers["sess-always"])
+            await ms.close_all()
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()
