@@ -8,6 +8,7 @@ Unofficial. Nanit has no public API; this uses the calls its app makes. See READ
   python bridge.py probe               show the shape of what Nanit returns (field names only)
   python bridge.py --dry-run           read Nanit, print what would be sent, send nothing
   python bridge.py                     one sync (for cron or launchd)
+  python bridge.py import --days 30    import older sleep history (skips sleeps already in Miara)
   python bridge.py watch               keep running: every minute or two, sooner when Miara asks
   python bridge.py --sandbox [watch]   made-up Nanit data into Miara's public sandbox family
 
@@ -59,6 +60,13 @@ DECLARED_METRICS: list[dict] = []
 # How far back each sync looks. Nanit finishes a sleep's record after the fact, so every sync
 # re-reads the last two days; rows that haven't changed since they were sent aren't sent again.
 LOOKBACK = timedelta(hours=48)
+# Miara accepts entries up to 3 years old. Stay a day inside so clocks never trip the cutoff.
+MAX_HISTORY_AGE = timedelta(days=365 * 3 - 1)
+# History imports walk backward in overlapping calendar chunks so overnight sleeps crossing a
+# boundary aren't split, and stop early on --all once consecutive chunks are empty.
+HISTORY_CHUNK_DAYS = 14
+HISTORY_CHUNK_OVERLAP = timedelta(days=1)
+HISTORY_EMPTY_STOP = 2
 # A wake shorter than this doesn't end a sleep (a stir, a resettle).
 SHORT_WAKE = timedelta(minutes=5)
 # Nanit's feed posts FELL_ASLEEP and WOKE_UP up to ~17 minutes late. A sleep the calendar has just
@@ -103,6 +111,179 @@ async def fetch_async(n: nanit.Nanit, state: dict, now: datetime) -> list[dict]:
                     "feed": feed, "calendar": calendar,
                     "room": {"celsius": room[0], "humidity": room[1]}, "at": iso(now)})
     return out
+
+
+def _calendar_dedupe_key(item: dict) -> tuple:
+    uid = item.get("uid")
+    if uid is not None and uid != "":
+        return ("uid", str(uid))
+    return ("sig", str(item.get("type") or ""), str(item.get("time")), str(item.get("duration")))
+
+
+async def fetch_history_async(
+    n: nanit.Nanit,
+    now: datetime,
+    *,
+    since: datetime | None = None,
+    days: int | None = None,
+    max_chunks: int | None = None,
+) -> list[dict]:
+    """Fetch historical calendar items per baby in overlapping chunks going backward from `now`.
+
+    Only calls Nanit's `/babies/{uid}/calendar` (never `/events` or camera sensors). Stops early
+    on `--all` (`since=None, days=None`) after `HISTORY_EMPTY_STOP` consecutive empty chunks, and
+    never goes past Miara's 3-year window.
+    """
+    floor_3y = now - MAX_HISTORY_AGE
+    stop_on_empty = since is None and days is None
+    if since is not None:
+        target_start = max(parse_time(since), floor_3y)
+    elif days is not None:
+        target_start = max(now - timedelta(days=days), floor_3y)
+    else:
+        target_start = floor_3y
+
+    chunk_span = timedelta(days=HISTORY_CHUNK_DAYS)
+    out = []
+    for baby in await n.babies():
+        if not baby.uid:
+            continue
+        seen: dict[tuple, dict] = {}
+        cursor_end = now
+        empty_streak = 0
+        chunks_done = 0
+        while cursor_end > target_start:
+            if max_chunks is not None and chunks_done >= max_chunks:
+                break
+            chunk_start = max(target_start, cursor_end - chunk_span)
+            query_end = min(now, cursor_end + HISTORY_CHUNK_OVERLAP) if chunks_done > 0 else cursor_end
+            cal = await n.calendar(baby.uid, int(chunk_start.timestamp()), int(query_end.timestamp()))
+            chunks_done += 1
+            new_in_chunk = 0
+            for c in cal:
+                t = c.get("time")
+                if t is None:
+                    continue
+                t_val = float(t)
+                if t_val < target_start.timestamp() or t_val > now.timestamp():
+                    continue
+                key = _calendar_dedupe_key(c)
+                if key not in seen:
+                    seen[key] = c
+                    new_in_chunk += 1
+            if not cal or new_in_chunk == 0:
+                empty_streak += 1
+                if stop_on_empty and empty_streak >= HISTORY_EMPTY_STOP:
+                    break
+            else:
+                empty_streak = 0
+            cursor_end = chunk_start
+        items_sorted = sorted(seen.values(), key=lambda c: float(c.get("time") or 0))
+        out.append({
+            "type": "baby_history",
+            "uid": baby.uid,
+            "name": baby.name,
+            "camera_uid": baby.camera_uid,
+            "calendar": items_sorted,
+            "at": iso(now),
+        })
+    return out
+
+
+def filter_history_age(entries: list[dict], now: datetime) -> tuple[list[dict], int]:
+    """Drop entries older than Miara's 3-year window so imports don't send guaranteed rejections."""
+    cutoff = now - MAX_HISTORY_AGE
+    kept, dropped = [], 0
+    for e in entries:
+        at = e.get("started_at")
+        if at and parse_time(at) < cutoff:
+            dropped += 1
+        else:
+            kept.append(e)
+    return kept, dropped
+
+
+def map_history(
+    items: list[dict],
+    state: dict | None = None,
+    children: dict | None = None,
+    *,
+    include_logs: bool | None = None,
+    now: datetime | None = None,
+) -> tuple[list[dict], int, dict[str, int]]:
+    """Turn `fetch_history_async()` output into `(entries, dropped_old, unread_logs)`.
+
+    Never mutates live-sync state (`open`, `settling`, `room_at`, `sleeps`) and never prunes
+    known entries. Reuses recent `state["sleeps"]` ids when a sleep overlaps the live lookback
+    window so re-importing over the last 48 hours stays idempotent.
+    """
+    state = state or {}
+    children = children or {}
+    want_logs = INCLUDE_NANIT_LOGS if include_logs is None else include_logs
+    entries: list[dict] = []
+    unread_all: dict[str, int] = {}
+    for it in items:
+        if it.get("type") != "baby_history":
+            continue
+        uid = it["uid"]
+        child = children.get(uid) or children.get("*")
+        if not child:
+            continue
+        known = (state.get("sleeps") or {}).get(uid) or {}
+        cal = it.get("calendar") or []
+        prev_include = INCLUDE_NANIT_LOGS
+        try:
+            globals()["INCLUDE_NANIT_LOGS"] = want_logs
+            cal_sleeps = sleeps_from_calendar(cal)
+        finally:
+            globals()["INCLUDE_NANIT_LOGS"] = prev_include
+        merged = merge_sleeps(uid, [], cal_sleeps, known, now=None)
+        for s in merged:
+            e = {
+                "source_event_id": s["sid"],
+                "kind": "sleep",
+                "child_id": child,
+                "started_at": iso(s["start"]),
+                "details": {},
+            }
+            if s["end"] is not None:
+                e["ended_at"] = iso(s["end"])
+            entries.append(e)
+        if want_logs:
+            logs, unread = logs_from_calendar(uid, cal, child)
+            entries.extend(logs)
+            for label, n_un in unread.items():
+                unread_all[label] = unread_all.get(label, 0) + n_un
+    ref_now = now or max((parse_time(it["at"]) for it in items if it.get("at")), default=datetime.now(timezone.utc))
+    entries, dropped_old = filter_history_age(entries, ref_now)
+    entries.sort(key=lambda e: e["started_at"])
+    return entries, dropped_old, unread_all
+
+
+def summarize_history(entries: list[dict]) -> dict:
+    """Compact summary dict `{total, counts, earliest, latest, text}` for history previews."""
+    counts: dict[str, int] = {}
+    times: list[datetime] = []
+    for e in entries:
+        k = str(e.get("kind") or "entry")
+        counts[k] = counts.get(k, 0) + 1
+        if e.get("started_at"):
+            times.append(parse_time(e["started_at"]))
+    nouns = {
+        "sleep": ("sleep", "sleeps"),
+        "diaper": ("diaper", "diapers"),
+        "bottle": ("bottle", "bottles"),
+        "nursing": ("nursing session", "nursing sessions"),
+        "pump": ("pumping session", "pumping sessions"),
+    }
+    parts = [f"{n} {nouns.get(k, (k, k + 's'))[0 if n == 1 else 1]}" for k, n in counts.items()]
+    earliest = iso(min(times)) if times else None
+    latest = iso(max(times)) if times else None
+    text = ", ".join(parts) if parts else "no entries"
+    if times:
+        lo, hi = min(times).strftime("%Y-%m-%d"), max(times).strftime("%Y-%m-%d")
+        text += f" ({lo})" if lo == hi else f" ({lo} to {hi})"
+    return {"total": len(entries), "counts": counts, "earliest": earliest, "latest": latest, "text": text}
 
 
 # ---------------------------------------------------------------------------
@@ -551,8 +732,18 @@ class SampleNanit:
                                ev("f4", "FELL_ASLEEP", t(12, 7)), ev("f5", "WOKE_UP", t(4)), ev("f6", "VISIT", t(3)),
                                ev("f7", "PUT_TO_SLEEP", t(0, 25))]}
         if path.endswith("/calendar"):
-            return {"calendar": [{"uid": "c1", "type": "auto_sleep", "time": t(14), "duration": 10 * 3600},
-                                 {"uid": "c2", "type": "diaper_change", "change_type": "pee", "time": t(3, 50)}]}
+            recent = [{"uid": "c1", "type": "auto_sleep", "time": t(14), "duration": 10 * 3600},
+                      {"uid": "c2", "type": "diaper_change", "change_type": "pee", "time": t(3, 50)}]
+            start = params.get("start")
+            end = params.get("end")
+            if start is None and end is None:
+                return {"calendar": recent}
+            older = [{"uid": "c_h1", "type": "auto_sleep", "time": t(24 * 5 + 14), "duration": 9 * 3600},
+                     {"uid": "c_h2", "type": "auto_sleep", "time": t(24 * 12 + 14), "duration": 10 * 3600}]
+            lo = float(start) if start is not None else float("-inf")
+            hi = float(end) if end is not None else float("inf")
+            cal = [c for c in recent + older if lo <= float(c["time"]) <= hi]
+            return {"calendar": cal}
         return {}
 
     def room(self, baby) -> tuple[float, float]:
@@ -796,10 +987,13 @@ def reading_key(r: dict) -> str:
 
 
 def send(client: Client, child_id: str | None, entries: list[dict], readings: list[dict], state: dict | None = None,
-         now: str | None = None) -> dict:
+         now: str | None = None, on_overlap: str = "suggest", on_batch_done=None) -> dict:
     """Send what changed, entries then readings, in batches. Returns a summary dict (see print_summary).
 
     Each row may carry its own child_id (one bridge, several children); `child_id` fills in the rest.
+    Pass `on_overlap="skip"` for historical imports so sleeps overlapping ones already in Miara are
+    skipped instead of queuing suggestions on Timeline. Pass `on_batch_done` to checkpoint `state`
+    after each batch so hitting a daily limit resumes cleanly tomorrow.
     """
     state = state if state is not None else {}
     now = now or iso(datetime.now(timezone.utc))
@@ -807,19 +1001,28 @@ def send(client: Client, child_id: str | None, entries: list[dict], readings: li
     readings = [dict(r, child_id=r.get("child_id") or child_id) for r in readings]
     entries, readings = unsent(entries, state, entry_key), unsent(readings, state, reading_key)
     replayed_before = client.replayed
-    summary = {"replayed": 0, "entries": {s: 0 for s in STATUSES}, "reasons": [], "readings_saved": 0, "readings_received": 0, "declared": []}
+    summary = {"replayed": 0, "entries": {s: 0 for s in STATUSES}, "overlap_skipped": 0, "reasons": [],
+               "readings_saved": 0, "readings_received": 0, "declared": []}
     for batch in batches(entries):
-        res = client.request("POST", "/events:batch", {"entries": batch})
+        body: dict = {"entries": batch}
+        if on_overlap == "skip":
+            body["on_overlap"] = "skip"
+        res = client.request("POST", "/events:batch", body)
         done = set()
         for r in res.get("results", []):
             status = r.get("status", "rejected")
             summary["entries"][status] = summary["entries"].get(status, 0) + 1
-            if status in ("suggested", "skipped", "rejected"):
+            if status == "skipped" and r.get("reason") == "overlap":
+                summary["overlap_skipped"] += 1
+                summary["reasons"].append((status, r.get("source_event_id"), _STATUS_WORDS["overlap"]))
+            elif status in ("suggested", "skipped", "rejected"):
                 summary["reasons"].append((status, r.get("source_event_id"), r.get("error") or _STATUS_WORDS[status]))
             if status != "rejected":
                 done.add(r.get("source_event_id"))
             note_kept(r, state, summary)
         mark_sent([e for e in batch if e["source_event_id"] in done], state, entry_key, now)
+        if on_batch_done is not None:
+            on_batch_done(state)
     if readings:
         summary["declared"] = declare_metrics(client, readings, state)
         for batch in batches(readings):
@@ -827,6 +1030,8 @@ def send(client: Client, child_id: str | None, entries: list[dict], readings: li
             summary["readings_saved"] += res.get("saved", 0)
             summary["readings_received"] += res.get("received", len(batch))
             mark_sent(batch, state, reading_key, now)
+            if on_batch_done is not None:
+                on_batch_done(state)
     summary["replayed"] = client.replayed - replayed_before
     summary["sent"] = len(entries) + len(readings)
     return summary
@@ -856,6 +1061,7 @@ def ended_in_miara(state: dict, source_event_id: str) -> str | None:
 _STATUS_WORDS = {
     "suggested": "overlaps a sleep someone logged; it waits for them to answer",
     "skipped": "someone deleted it in Miara or answered its suggestion, so it isn't brought back",
+    "overlap": "overlaps a sleep already in Miara; kept Miara's",
 }
 
 
@@ -1250,6 +1456,10 @@ async def probe(n) -> int:
         sleeps = [c for c in cal if c.get("type") == "auto_sleep"]
         if sleeps:
             print("  auto_sleep shape:", json.dumps(shape(sleeps[0])))
+        cal30 = await n.calendar(b.uid, now - 30 * 86400, now)
+        times30 = [float(c["time"]) for c in cal30 if c.get("time") is not None]
+        oldest = f", oldest {round((now - min(times30)) / 86400, 1)}d ago" if times30 else ""
+        print(f"  calendar (30 d): {len(cal30)} items{oldest}")
         await probe_raw(n, b.uid, now)
         t, h = await n.room(b)
         print(f"  room: temperature {'yes' if t is not None else 'no'}, humidity {'yes' if h is not None else 'no'}")
@@ -1297,14 +1507,98 @@ def status(guide) -> int:
     return 0
 
 
+async def import_history_async(
+    n,
+    client: Client | None,
+    state: dict,
+    state_path: Path | None,
+    children: dict,
+    now: datetime,
+    *,
+    days: int | None = None,
+    since: datetime | None = None,
+    all_history: bool = False,
+    on_overlap: str = "skip",
+    dry_run: bool = False,
+    include_logs: bool | None = None,
+    max_chunks: int | None = None,
+    on_batch_done=None,
+) -> dict | None:
+    """Fetch older Nanit calendar history, preview or send it with `on_overlap` (default 'skip')."""
+    if all_history:
+        fetch_days, fetch_since = None, None
+    elif since is not None:
+        fetch_days, fetch_since = None, since
+    else:
+        fetch_days, fetch_since = days or 30, None
+
+    items = await fetch_history_async(n, now, since=fetch_since, days=fetch_days, max_chunks=max_chunks)
+    if dry_run and not children:
+        children = {"*": "MIARA_CHILDREN-not-set"}
+    entries, dropped_old, unread = map_history(items, state, children, include_logs=include_logs, now=now)
+    entries, _, problems = check(entries, [], {d["metric"] for d in DECLARED_METRICS})
+    info = summarize_history(entries)
+    if dry_run:
+        print(f"Read Nanit history: {info['text']}.")
+        if dropped_old:
+            print(f"  Left out {dropped_old} entr{'y' if dropped_old == 1 else 'ies'} older than 3 years (Miara's limit).")
+        for e in entries[:10]:
+            print("  entry  ", canonical(e))
+        if len(entries) > 10:
+            print(f"  … and {len(entries) - 10} more.")
+        for sid, why in problems:
+            print(f"  would reject: {sid}: {why}")
+        for label, count_u in unread.items():
+            print(f"  not read: {count_u} Nanit {label}. Run probe and open an issue with its output.")
+        print(f"Dry run (on_overlap={on_overlap}): nothing was sent.")
+        return None
+
+    print(f"Read Nanit history: {info['text']}.")
+    if dropped_old:
+        print(f"  Left out {dropped_old} entr{'y' if dropped_old == 1 else 'ies'} older than 3 years (Miara's limit).")
+    if not entries:
+        print("Nothing to import.")
+        return {"sent": 0, "entries": {s: 0 for s in STATUSES}, "overlap_skipped": 0, "reasons": [],
+                "readings_saved": 0, "readings_received": 0, "declared": [], "replayed": 0}
+    checkpoint = on_batch_done or ((lambda st: save_state(state_path, st)) if state_path is not None else None)
+    summary = await asyncio.to_thread(
+        send, client, None, entries, [], state, iso(now), on_overlap=on_overlap, on_batch_done=checkpoint
+    )
+    if summary["sent"] or problems:
+        print_summary(summary, problems)
+    else:
+        print("Everything in that range was already imported.")
+    state["last_import"] = iso(now)
+    if state_path is not None:
+        save_state(state_path, state)
+    return summary
+
+
 def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, nanit_rest=None) -> int:
     ap = argparse.ArgumentParser(description="Send a Nanit camera's sleeps and room readings to Miara.")
-    ap.add_argument("command", nargs="?", default="sync", choices=["sync", "watch", "setup", "probe", "status", "stop"])
+    ap.add_argument("command", nargs="?", default="sync",
+                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop"])
     ap.add_argument("--sandbox", action="store_true", help="made-up Nanit data into Miara's public sandbox family")
     ap.add_argument("--dry-run", action="store_true", help="read Nanit and print what would be sent; send nothing")
     ap.add_argument("--child", help="Miara child id for every Nanit baby (or set MIARA_CHILDREN)")
     ap.add_argument("--state", help="state file (default state.json, or state.sandbox.json with --sandbox)")
+    ap.add_argument("--days", type=int, help="for import: how many days back to read (default 30)")
+    ap.add_argument("--since", help="for import: read from this ISO time (e.g. 2026-09-01T00:00:00Z)")
+    ap.add_argument("--all", dest="all_history", action="store_true",
+                    help="for import: read all available history (up to Miara's 3-year limit)")
+    ap.add_argument("--on-overlap", choices=["skip", "suggest"], default="skip",
+                    help="for import: skip sleeps overlapping ones already in Miara (default) or queue suggestions")
+    ap.add_argument("--sleeps-only", action="store_true",
+                    help="for import: import only sleeps, leaving out manual Nanit diapers/feeds")
     args = ap.parse_args(argv)
+
+    if args.command == "import":
+        if sum(bool(x) for x in (args.days is not None, bool(args.since), args.all_history)) > 1:
+            print("Error: use only one of --days, --since, or --all.", file=sys.stderr)
+            return 1
+        if args.days is not None and args.days < 1:
+            print("Error: --days must be at least 1.", file=sys.stderr)
+            return 1
 
     if args.command in ("setup", "status", "stop"):
         import guide
@@ -1327,9 +1621,22 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
             if not token and not args.dry_run:
                 raise BridgeError("No Miara token. Make one in the app (Profile → Siri, assistants and connections → "
                                   "New connection), then put MIARA_TOKEN=... in .env. To try it without one, run with --sandbox.")
-            client = Client(base, token, http=http, sleep=sleep) if token else None
+            client = Client(base, token, http=http, sleep=sleep) if token and not args.dry_run else None
             children = resolve_children(client, args.sandbox, args.child)
             state = load_state(state_path)
+            if args.command == "import":
+                if not args.dry_run and not children:
+                    raise BridgeError("The bridge doesn't know which Miara child to write to. Run: ./install.sh")
+                await import_history_async(
+                    n, client, state, state_path, children, now or datetime.now(timezone.utc),
+                    days=args.days,
+                    since=parse_time(args.since) if args.since else None,
+                    all_history=args.all_history,
+                    on_overlap=args.on_overlap,
+                    dry_run=args.dry_run,
+                    include_logs=False if args.sleeps_only else None,
+                )
+                return 0
             if args.dry_run:
                 await sync_once(n, client, state, children, now or datetime.now(timezone.utc), dry_run=True)
                 return 0
@@ -1347,7 +1654,10 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
         print("\nStopped.")
         return 0
     except DailyLimit as exc:
-        print(f"Stopped: {exc}\nNothing is lost: the next run sends what this one couldn't.", file=sys.stderr)
+        if args.command == "import":
+            print(f"Stopped: {exc}\nProgress so far was saved. Run the same import command again tomorrow to finish.", file=sys.stderr)
+        else:
+            print(f"Stopped: {exc}\nNothing is lost: the next run sends what this one couldn't.", file=sys.stderr)
         return 3
     except (BridgeError, nanit.NanitError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -53,7 +53,7 @@ You'll need about 15 minutes, once. Everything happens in a web browser.
    1. **Sign in to Nanit.** Your email and password, then the code Nanit sends you.
    2. **Connect to Miara.** Click **Open Miara to approve**. In Miara, sign in, check that the code matches the one on the page, choose your child and approve. Come back to the page: it moves on by itself. (If that doesn't work, **Paste a token instead** is there.)
    3. **Choose the child.** It matches Nanit's baby to the Miara child with the same name, or asks. It also asks whether to add what you log by hand in the Nanit app (diapers, bottles, nursing, pumping, naps). Log each one in one app, not both.
-   4. **Check, then start.** It shows the last two days from Nanit. Nothing has gone to Miara yet. Click **Add these and start**.
+   4. **Check, then start.** It shows the last two days from Nanit. Nothing has gone to Miara yet. Click **Add these and start**. You can also open **Import older sleep history** right there (or anytime later on the status page) to pull past days or months from Nanit — sleeps overlapping ones already in Miara are skipped.
 8. **Check that it works.** After the next nap, wait up to 30 minutes, then open Miara. The sleep should be there. The setup page shows when it last checked and whether anything went wrong.
 
 **Where things are kept.** The Nanit sign-in and the Miara connection live in the private Blob store in your own Vercel account, and nowhere else. Your Nanit password is never saved. The password you chose in step 5 is the only thing standing between the setup page and anyone who finds its address, so make it a good one.
@@ -91,7 +91,7 @@ It gets Python ready if this computer needs it, then walks you through four step
 1. **Sign in to Nanit.** Email, password, and the code Nanit sends you. The password is used once and never saved. What's saved is the sign-in Nanit gives back, in `~/.config/nanit-bridge/session.json`, readable only by you. That sign-in is full access to your Nanit account, so don't copy it anywhere. If you think it leaked, change your Nanit password and run `./install.sh` again.
 2. **Connect to Miara.** It opens Miara in your browser (over SSH or with no screen, it prints the link to open elsewhere). Sign in, check the code, choose the child and approve. Pasting a token made in the app still works if that fails.
 3. **Choose the child.** It matches Nanit's baby to the Miara child of the same name, or asks.
-4. **Check, then start.** It shows the sleeps from the last two days and asks before adding them. Then it asks whether to keep running in the background (on a Mac it starts again at login).
+4. **Check, then start.** It shows the sleeps from the last two days and asks before adding them, offers to import older sleep history (7 days, 30 days, or all available), and asks whether to keep running in the background (on a Mac it starts again at login).
 
 Run `./install.sh` again any time to change something. It keeps what's done and asks before changing it.
 
@@ -110,9 +110,23 @@ To try it first with made-up data, sending an invented baby's sleeps to Miara's 
 Each check reads the last two days and sends only what changed. (On Vercel the schedule is one check about every 15 minutes, whatever is going on.)
 
 ```sh
-.venv/bin/python bridge.py status   # running? when did it last check?
-.venv/bin/python bridge.py stop     # stop it, and don't start at login
+.venv/bin/python bridge.py status            # running? when did it last check?
+.venv/bin/python bridge.py import --days 30  # import older sleep history (skips overlaps in Miara)
+.venv/bin/python bridge.py stop              # stop it, and don't start at login
 ```
+
+### Importing older sleep history
+
+Setup offers to pull older history when you connect, and you can also run it any time without re-running setup:
+
+```sh
+.venv/bin/python bridge.py import --days 30 --dry-run  # preview count and date range; sends nothing
+.venv/bin/python bridge.py import --days 30            # import the last 30 days
+.venv/bin/python bridge.py import --all                # all available history (up to Miara's 3-year limit)
+.venv/bin/python bridge.py import --days 30 --sleeps-only
+```
+
+How far back Nanit keeps history depends on your Nanit Insights plan (2 days on Sleep, 30 days on Memories, unlimited on Milestones; Miara accepts up to 3 years). By default, `import` skips sleeps that overlap ones already logged in Miara (`--on-overlap skip`) so Timeline isn't flooded with "Two versions" prompts (pass `--on-overlap suggest` if you want them). Progress is saved after each 500-entry batch: if a large backfill hits Miara's 2,000-entry daily limit, run the same command again tomorrow to finish.
 
 On Linux, `./install.sh` sets everything up except the background part: use `schedule/nanit-bridge.service`.
 

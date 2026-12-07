@@ -321,6 +321,81 @@ def check_and_send(io: IO, token: str, children: dict, state_path: Path, http=No
     return True
 
 
+async def _preview_history(children: dict, state: dict, now: datetime, *, days: int | None, all_history: bool, n=None):
+    async def read(client_n):
+        items = await bridge.fetch_history_async(client_n, now, days=None if all_history else days)
+        entries, dropped_old, unread = bridge.map_history(items, state, children, now=now)
+        entries, _, _ = bridge.check(entries, [], {d["metric"] for d in bridge.DECLARED_METRICS})
+        return entries, dropped_old, unread
+    if n is not None:
+        return await read(n)
+    async with nanit.Nanit() as real:
+        return await read(real)
+
+
+def offer_history_import(io: IO, token: str, children: dict, state_path: Path, http=None, nanit_client=None,
+                         now: datetime | None = None) -> bool:
+    """Optionally import older Nanit sleep history during setup, skipping sleeps already in Miara."""
+    io.out("\n  Import older history from Nanit too?")
+    pick = io.choose(
+        "  How far back? (pick 4 to skip for now)",
+        ["Last 7 days", "Last 30 days", "All available (up to 3 years)"],
+    )
+    if pick is None:
+        io.out("  OK. You can import older history any time: .venv/bin/python bridge.py import --days 30")
+        return False
+    days, all_history = [(7, False), (30, False), (None, True)][pick]
+    now = now or datetime.now(timezone.utc)
+    state = bridge.load_state(state_path)
+    label = "all available history" if all_history else f"the last {days} days"
+    io.out(f"  Reading {label} from Nanit…")
+    entries, dropped_old, unread = asyncio.run(
+        _preview_history(children, state, now, days=days, all_history=all_history, n=nanit_client)
+    )
+    if not entries:
+        io.out(f"  Nothing found in Nanit for {label}.")
+        return False
+    info = bridge.summarize_history(entries)
+    io.out(f"  Found {info['text']}.")
+    if dropped_old:
+        io.out(f"  Left out {dropped_old} entr{'y' if dropped_old == 1 else 'ies'} older than 3 years (Miara's limit).")
+    for lbl, n_un in unread.items():
+        io.out(f"  Not added: {n_un} Nanit {lbl} entr{'y' if n_un == 1 else 'ies'} this bridge can't read yet.")
+    io.out("  Sleeps that overlap ones already in Miara will be skipped, keeping Miara's.")
+    if not io.yes("  Import these to Miara now?"):
+        io.out("  Nothing was imported. You can run .venv/bin/python bridge.py import later.")
+        return False
+    client = bridge.Client(os.environ.get("MIARA_BASE", bridge.DEFAULT_BASE), token, http=http)
+    try:
+        summary = bridge.send(
+            client, None, entries, [], state, bridge.iso(now),
+            on_overlap="skip", on_batch_done=lambda st: bridge.save_state(state_path, st),
+        )
+    except bridge.DailyLimit as exc:
+        io.out(f"  Stopped: {exc}")
+        io.out("  Progress so far was saved. Run .venv/bin/python bridge.py import tomorrow to finish.")
+        return False
+    state["last_import"] = bridge.iso(now)
+    bridge.save_state(state_path, state)
+    e = summary["entries"]
+    added = e.get("saved", 0) + e.get("updated", 0)
+    already = e.get("unchanged", 0)
+    overlapped = summary.get("overlap_skipped", 0)
+    other_skipped = max(0, e.get("skipped", 0) - overlapped)
+    msg = f"Imported {added} entr{'y' if added == 1 else 'ies'}."
+    notes = []
+    if already:
+        notes.append(f"{already} already in Miara")
+    if overlapped:
+        notes.append(f"{overlapped} skipped (overlapped existing Miara sleep)")
+    if other_skipped:
+        notes.append(f"{other_skipped} skipped")
+    if notes:
+        msg += " (" + ", ".join(notes) + ")"
+    done(io, msg)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Keep running
 # ---------------------------------------------------------------------------
@@ -447,7 +522,8 @@ def run(io: IO | None = None, env_file: Path | None = None, state_path: Path | N
         babies = sign_in_to_nanit(io)
         token, kids = connect_miara(io, env_file)
         children = choose_children(io, babies, kids, env_file)
-        check_and_send(io, token, children, state_path, env_file=env_file)
+        if check_and_send(io, token, children, state_path, env_file=env_file):
+            offer_history_import(io, token, children, state_path)
         keep_running(io)
     except (KeyboardInterrupt, EOFError):
         io.out("\n\nStopped. Run ./install.sh to pick up where you left off.")

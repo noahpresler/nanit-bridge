@@ -424,6 +424,97 @@ async def start(request: Request):
     return {"ok": True, **summarize(summary)}
 
 
+def _history_range(raw) -> tuple[int | None, bool]:
+    """Parse a days parameter ('7', '30', '90', 'all', or positive int <= 1095)."""
+    s = str(raw if raw is not None else "30").strip().lower()
+    if s == "all":
+        return None, True
+    try:
+        n = int(s)
+    except ValueError:
+        raise ValueError("Choose 7, 30, 90, or all.")
+    if n < 1 or n > 1095:
+        raise ValueError("Choose between 1 and 1,095 days, or all.")
+    return n, False
+
+
+@app.get("/api/history/preview")
+async def history_preview(request: Request):
+    denied = guard(request)
+    if denied:
+        return denied
+    cfg = load_config()
+    if not cfg.get("children"):
+        return fail("Choose the child first.")
+    try:
+        days, all_history = _history_range(request.query_params.get("days", "30"))
+    except ValueError as exc:
+        return fail(str(exc))
+    sleeps_only = request.query_params.get("sleeps_only") == "1"
+    include_logs = False if sleeps_only else bool(cfg.get("include_logs", True))
+    state = db().get_json(STATE) or {}
+    now = now_utc()
+    try:
+        async with nanit.Nanit(rest=nanit_rest(cfg)) as n:
+            items = await bridge.fetch_history_async(n, now, days=None if all_history else days, max_chunks=26)
+    except (nanit.NanitError, bridge.BridgeError) as exc:
+        return fail(str(exc), 502)
+    entries, dropped_old, unread = bridge.map_history(items, state, cfg["children"], include_logs=include_logs, now=now)
+    entries, _, _ = bridge.check(entries, [], {d["metric"] for d in bridge.DECLARED_METRICS})
+    info = bridge.summarize_history(entries)
+    return {
+        **info,
+        "dropped_old": dropped_old,
+        "unread": [{"label": k, "count": v} for k, v in unread.items()],
+    }
+
+
+@app.post("/api/history/import")
+@locked
+async def history_import(request: Request):
+    cfg = load_config()
+    if not cfg.get("children") or not cfg.get("miara_token"):
+        return fail("Finish the earlier steps first.")
+    body = await request.json()
+    try:
+        days, all_history = _history_range(body.get("days", "30"))
+    except ValueError as exc:
+        return fail(str(exc))
+    sleeps_only = bool(body.get("sleeps_only", False))
+    include_logs = False if sleeps_only else bool(cfg.get("include_logs", True))
+    state = db().get_json(STATE) or {}
+    now = now_utc()
+    client = miara(cfg)
+    try:
+        async with nanit.Nanit(rest=nanit_rest(cfg)) as n:
+            items = await bridge.fetch_history_async(n, now, days=None if all_history else days, max_chunks=26)
+        entries, dropped_old, _ = bridge.map_history(items, state, cfg["children"], include_logs=include_logs, now=now)
+        entries, _, _ = bridge.check(entries, [], {d["metric"] for d in bridge.DECLARED_METRICS})
+        summary = await asyncio.to_thread(
+            bridge.send, client, None, entries, [], state, bridge.iso(now),
+            on_overlap="skip", on_batch_done=lambda st: db().put_json(STATE, st),
+        )
+    except bridge.DailyLimit as exc:
+        db().put_json(STATE, state)
+        return fail(f"{exc} Progress so far was saved. Come back tomorrow to finish.", 429)
+    except (bridge.BridgeError, nanit.NanitError) as exc:
+        return fail(str(exc), 502)
+    state["last_import"] = bridge.iso(now)
+    db().put_json(STATE, state)
+    e = summary["entries"]
+    return {
+        "ok": True,
+        "total": len(entries),
+        "saved": e.get("saved", 0),
+        "updated": e.get("updated", 0),
+        "unchanged": e.get("unchanged", 0),
+        "skipped": e.get("skipped", 0),
+        "overlap_skipped": summary.get("overlap_skipped", 0),
+        "rejected": e.get("rejected", 0),
+        "dropped_old": dropped_old,
+    }
+
+
 @app.post("/api/disconnect")
 @locked
 async def disconnect(request: Request):
