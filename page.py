@@ -235,6 +235,45 @@ async function viewChild() {
     errBox(), h("div", {class: "row"}, btn));
 }
 
+function historyBox() {
+  const sel = h("select", {id: "hdays", "aria-label": "How far back to import"},
+    h("option", {value: "7"}, "Last 7 days"),
+    h("option", {value: "30", selected: true}, "Last 30 days"),
+    h("option", {value: "90"}, "Last 90 days"),
+    h("option", {value: "all"}, "All available (up to 1 year per run)"));
+  const out = h("div", {style: "margin-top:14px"});
+  const checkBtn = h("button", {type: "button", class: "plain"}, "Check history");
+  checkBtn.onclick = () => busy(checkBtn, "Reading Nanit…", async () => {
+    out.replaceChildren();
+    const r = await api(`/api/history/preview?days=${encodeURIComponent(sel.value)}`);
+    if (!r.ok) { out.replaceChildren(h("p", {class: "err", role: "alert"}, r.data.error)); return; }
+    const d = r.data;
+    if (!d.total) { out.replaceChildren(h("p", {class: "muted"}, "Nothing found in Nanit for that range.")); return; }
+    const impBtn = h("button", {type: "button"}, "Import to Miara");
+    impBtn.onclick = () => busy(impBtn, "Importing…", async () => {
+      const r2 = await api("/api/history/import", {days: sel.value});
+      if (!r2.ok) { out.append(h("p", {class: "err", role: "alert"}, r2.data.error)); return; }
+      const x = r2.data;
+      const added = (x.saved || 0) + (x.updated || 0);
+      const parts = [];
+      if (x.unchanged) parts.push(`${x.unchanged} already in Miara`);
+      if (x.overlap_skipped) parts.push(`${x.overlap_skipped} skipped because they overlapped Miara`);
+      const extra = parts.length ? ` (${parts.join(", ")})` : "";
+      out.replaceChildren(h("p", {class: "note"}, `Imported ${added} ${added === 1 ? "entry" : "entries"}${extra}.`));
+    });
+    out.replaceChildren(
+      h("p", {}, `Found ${d.text}.`),
+      d.dropped_old ? h("p", {class: "muted small"}, `Left out ${d.dropped_old} entries older than 3 years (Miara's limit).`) : null,
+      h("p", {class: "muted small"}, "Sleeps that overlap ones already in Miara will be skipped, keeping Miara's."),
+      h("div", {class: "row"}, impBtn));
+  });
+  return h("details", {},
+    h("summary", {}, "Import older sleep history"),
+    h("p", {class: "muted small"}, "Pull past sleeps from Nanit without touching sleeps you already logged in Miara."),
+    h("label", {for: "hdays"}, "How far back"), sel,
+    h("div", {class: "row"}, checkBtn), out);
+}
+
 async function viewCheck() {
   show(...head(4, "Check, then start"), h("p", {class: "muted"}, "Reading the last two days from Nanit…"));
   const r = await api("/api/preview");
@@ -255,7 +294,7 @@ async function viewCheck() {
   show(...head(4, "Check, then start", d.entries.length ? "This is what Nanit has for the last two days. Nothing has been sent to Miara yet." : null),
     list, d.unread.map(u => h("p", {class: "muted small"}, `Not added: ${u.count} Nanit ${u.label} entries this bridge can't read yet.`)),
     d.readings ? h("p", {class: "muted"}, "And the nursery's temperature and humidity.") : null,
-    errBox(), h("div", {class: "row"}, btn));
+    errBox(), h("div", {class: "row"}, btn), historyBox());
 }
 
 function viewDone() {
@@ -280,6 +319,7 @@ function viewDone() {
     s.last_error ? h("p", {class: "err", role: "alert"}, "The last check didn't work: " + s.last_error) : null,
     signedOut ? h("p", {}, "Sign in to Nanit again to fix this.") : null,
     h("p", {class: "muted"}, "Next check within about 15 minutes. A wake can show up 15 to 30 minutes after it happens."),
+    historyBox(),
     errBox(), h("div", {class: "row"}, out, dis),
     h("div", {class: "row"}, h("button", {type: "button", class: "link", onclick: async () => { await api("/api/logout", {}); await next(); }}, "Sign out of this page")));
 }

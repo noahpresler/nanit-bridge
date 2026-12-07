@@ -558,3 +558,122 @@ class LinkTests(unittest.TestCase):
             finally:
                 os.environ.clear()
                 os.environ.update(saved)
+
+
+class HistoryImportTests(unittest.TestCase):
+    def test_fetch_history_chunks_backward_dedupes_overlap_and_stops_on_empty(self):
+        import asyncio
+        from datetime import timedelta
+        calls = []
+
+        class FakeNanitRest:
+            def get(self, path, params):
+                if path == "/babies":
+                    return {"babies": [{"uid": "u1", "name": "Juniper", "camera_uid": "c1"}]}
+                if path == "/babies/u1/calendar":
+                    calls.append((params["start"], params["end"]))
+                    all_items = [
+                        # Split sleep right across the 14-day chunk boundary (2 min wake)
+                        {"uid": "s_part1", "type": "auto_sleep",
+                         "time": (T0 - timedelta(days=14, hours=2)).timestamp(), "duration": 7200},
+                        {"uid": "s_part2", "type": "auto_sleep",
+                         "time": (T0 - timedelta(days=14) + timedelta(minutes=2)).timestamp(), "duration": 3600},
+                        {"uid": "s_old", "type": "auto_sleep",
+                         "time": (T0 - timedelta(days=20)).timestamp(), "duration": 5400},
+                    ]
+                    return {"calendar": [c for c in all_items if params["start"] <= c["time"] <= params["end"]]}
+                return {}
+
+        async def go():
+            async with nanit.Nanit(rest=FakeNanitRest()) as n:
+                return await bridge.fetch_history_async(n, T0)
+
+        items = asyncio.run(go())
+        # Should walk chunks 0..14d, 14..28d, then stop after 2 consecutive empty chunks (28..42d, 42..56d)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items[0]["calendar"]), 3)  # deduped across overlapping chunk edge
+
+        # Boundary split sleep is joined into one sleep by map_history!
+        entries, dropped, unread = bridge.map_history(items, {}, {"u1": CHILD}, now=T0)
+        self.assertEqual(dropped, 0)
+        self.assertEqual(unread, {})
+        sleeps = [e for e in entries if e["kind"] == "sleep"]
+        self.assertEqual(len(sleeps), 2)
+        joined = [s for s in sleeps if s["source_event_id"] == "nanit:u1:s_part1"][0]
+        self.assertEqual(joined["ended_at"], bridge.iso(T0 - timedelta(days=14) + timedelta(hours=1, minutes=2)))
+
+    def test_map_history_preserves_live_state_and_reuses_known_ids(self):
+        from datetime import timedelta
+        state = {
+            "open": {"u1": {"key": "nanit:u1:live_f1", "start": bridge.iso(T0 - timedelta(minutes=20))}},
+            "sleeps": {"u1": {"nanit:u1:live_f0": [bridge.iso(T0 - timedelta(hours=14)), bridge.iso(T0 - timedelta(hours=4))]}},
+            "last_sync": bridge.iso(T0 - timedelta(minutes=5)),
+        }
+        items = [{
+            "type": "baby_history", "uid": "u1", "name": "Juniper", "at": bridge.iso(T0),
+            "calendar": [
+                {"uid": "cal_recent", "type": "auto_sleep",
+                 "time": (T0 - timedelta(hours=14)).timestamp(), "duration": 10 * 3600},
+                {"uid": "cal_old", "type": "auto_sleep",
+                 "time": (T0 - timedelta(days=10)).timestamp(), "duration": 8 * 3600},
+                {"uid": "cal_diaper", "type": "diaper_change", "change_type": "pee",
+                 "time": (T0 - timedelta(days=10, hours=1)).timestamp()},
+            ],
+        }]
+        before_open = dict(state["open"])
+        entries, _, _ = bridge.map_history(items, state, {"u1": CHILD}, include_logs=False, now=T0)
+        self.assertEqual(state["open"], before_open)
+        self.assertEqual([e["source_event_id"] for e in entries], ["nanit:u1:cal_old", "nanit:u1:live_f0"])
+
+    def test_import_cli_sends_on_overlap_skip_and_preserves_last_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            state_path.write_text(json.dumps({"last_sync": "2026-11-18T10:00:00Z"}))
+            http = FakeHttp(
+                Resp(200, {"children": [{"id": CHILD}]}),
+                Resp(200, {"results": [
+                    {"source_event_id": "nanit:samplebaby:c_h2", "status": "skipped", "reason": "overlap"},
+                    {"source_event_id": "nanit:samplebaby:c_h1", "status": "saved"},
+                    {"source_event_id": "nanit:samplebaby:c1", "status": "saved"},
+                ]}),
+            )
+            code = bridge.main(
+                ["import", "--days", "30", "--sandbox", "--sleeps-only", "--state", str(state_path)],
+                http=http, sleep=lambda s: None, now=T0, nanit_rest=bridge.SampleNanit(T0),
+            )
+            self.assertEqual(code, 0)
+            batch_call = next(c for c in http.calls if c["url"].endswith("/events:batch"))
+            self.assertEqual(batch_call["body"]["on_overlap"], "skip")
+            kinds = {e["kind"] for e in batch_call["body"]["entries"]}
+            self.assertEqual(kinds, {"sleep"})
+            self.assertEqual(len(batch_call["body"]["entries"]), 3)  # c1, c_h1, c_h2
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["last_sync"], "2026-11-18T10:00:00Z")
+            self.assertEqual(state["last_import"], bridge.iso(T0))
+
+    def test_import_cli_dry_run_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp(Resp(500))
+            code = bridge.main(
+                ["import", "--days", "30", "--sandbox", "--dry-run", "--state", str(Path(tmp) / "s.json")],
+                http=http, sleep=lambda s: None, now=T0, nanit_rest=bridge.SampleNanit(T0),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(http.calls, [])
+
+    def test_import_checkpoints_state_before_daily_limit(self):
+        entries = [{"source_event_id": f"nanit:u1:s{i}", "kind": "sleep",
+                    "started_at": "2026-11-01T02:00:00Z", "ended_at": "2026-11-01T08:00:00Z", "details": {}}
+                   for i in range(501)]
+        first = Resp(200, {"results": [{"source_event_id": e["source_event_id"], "status": "saved"} for e in entries[:500]]})
+        second = Resp(429, {"error": {"code": "daily_limit", "message": "Done for today."}})
+        http = FakeHttp(first, second)
+        state = {}
+        saved_counts = []
+        with self.assertRaises(bridge.DailyLimit):
+            bridge.send(bridge.Client("https://example.test/api/v1", "tok", http=http, sleep=lambda s: None),
+                        CHILD, entries, [], state, on_overlap="skip",
+                        on_batch_done=lambda st: saved_counts.append(len(st.get("sent", {}))))
+        self.assertEqual(saved_counts, [500])
+        self.assertEqual(len(state["sent"]), 500)

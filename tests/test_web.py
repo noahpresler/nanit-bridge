@@ -96,6 +96,36 @@ class RouteTests(unittest.TestCase):
         r = self.c.get("/")
         self.assertEqual(r.status_code, 200)
         self.assertNotIn(SECRET, r.text)
+        self.assertIn("Import older sleep history", r.text)
+
+    def test_history_preview_and_import_routes(self):
+        import os
+        from unittest import mock
+        os.environ["BRIDGE_SANDBOX"] = "1"
+        self.assertEqual(self.c.get("/api/history/preview").status_code, 401)
+        self.assertEqual(self.c.post("/api/history/import", json={"days": 30}).status_code, 401)
+        self.c.post("/api/login", json={"password": SECRET})
+        self.c.post("/api/children", json={"children": {"samplebaby": "5a4d0b0c-0000-4000-8000-000000000011"}, "include_logs": True})
+        prev = self.c.get("/api/history/preview?days=30")
+        self.assertEqual(prev.status_code, 200)
+        self.assertEqual(prev.json()["counts"].get("sleep"), 3)
+
+        def fake_send(client, child_id, entries, readings, state, now, on_overlap="suggest", on_batch_done=None):
+            self.assertEqual(on_overlap, "skip")
+            if on_batch_done:
+                on_batch_done(state)
+            return {
+                "entries": {"saved": len(entries) - 1, "updated": 0, "unchanged": 0, "suggested": 0, "skipped": 1, "rejected": 0},
+                "overlap_skipped": 1, "reasons": [], "readings_saved": 0, "readings_received": 0, "declared": [], "replayed": 0, "sent": len(entries),
+            }
+
+        with mock.patch.object(web.bridge, "send", side_effect=fake_send):
+            imp = self.c.post("/api/history/import", json={"days": 30})
+        self.assertEqual(imp.status_code, 200)
+        body = imp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["overlap_skipped"], 1)
+        self.assertEqual(body["saved"], body["total"] - 1)
 
 
 if __name__ == "__main__":

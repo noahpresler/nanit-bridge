@@ -141,6 +141,30 @@ class GuideTests(unittest.TestCase):
         self.assertIn("✓ Added", yes.text())
         self.assertTrue(state.exists())
 
+    def test_offer_history_import_can_skip_or_import_with_on_overlap_skip(self):
+        n = nanit.Nanit(rest=bridge.SampleNanit(T0))
+        state = Path(self.tmp.name) / "state.json"
+
+        # Pick 4 = None of these (skip for now)
+        skip = Script("4")
+        self.assertFalse(guide.offer_history_import(skip, "tok", {"*": CHILD}, state, http=FakeHttp(Resp(500)),
+                                                    nanit_client=n, now=T0))
+        self.assertIn("bridge.py import", skip.text())
+
+        # Pick 2 = Last 30 days, then confirm "y"
+        http = FakeHttp(Resp(200, {"results": [
+            {"source_event_id": "nanit:samplebaby:c_h2", "status": "skipped", "reason": "overlap"},
+            {"source_event_id": "nanit:samplebaby:c_h1", "status": "saved"},
+            {"source_event_id": "nanit:samplebaby:c1", "status": "saved"},
+            {"source_event_id": "nanit:samplebaby:log:c2", "status": "saved"},
+        ]}))
+        yes = Script("2", "y")
+        self.assertTrue(guide.offer_history_import(yes, "tok", {"*": CHILD}, state, http=http, nanit_client=n, now=T0))
+        self.assertEqual(http.calls[0]["body"]["on_overlap"], "skip")
+        self.assertIn("Found 3 sleeps, 1 diaper", yes.text())
+        self.assertIn("1 skipped (overlapped existing Miara sleep)", yes.text())
+        self.assertIn("✓ Imported", yes.text())
+
     def test_background_service_runs_watch_from_this_folder(self):
         text = guide.plist_text("/x/.venv/bin/python")
         self.assertIn("<string>/x/.venv/bin/python</string>", text)
