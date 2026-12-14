@@ -622,6 +622,7 @@ class MonitorStreamer:
         self._last_breathing_push_mono: dict[str, float] = {}
         self._last_breathing_reading_bucket: dict[str, int] = {}
         self._breathing_locks: dict[str, asyncio.Lock] = {}
+        self._breathing_sweeping: set[str] = set()
         self._handled_breathing_cmds: dict[str, tuple[str, str]] = {}
         self.breathing_push_debounce: float = 15.0
 
@@ -806,6 +807,8 @@ class MonitorStreamer:
         """Handle real-time camera STING (breathing monitor) status pushes."""
         if not baby_uid or not self.breathing_enabled:
             return
+        if baby_uid in self._breathing_sweeping and not st.active:
+            return
         prev_state = self._breathing_state.get(baby_uid)
         new_state = st.state_name
         # Preserve explicit `not_in_view` while sweep finishes unless we locked on or explicitly stopped.
@@ -871,17 +874,22 @@ class MonitorStreamer:
         async with self._breathing_lock(baby.uid):
             if self._breathing_state.get(baby.uid) == "monitoring":
                 return "monitoring"
-            self._breathing_state[baby.uid] = "searching"
-            self._breathing_bpm[baby.uid] = None
-            self._breathing_updated_at[baby.uid] = datetime.now(timezone.utc)
-            await self._push_monitor_presence(baby.uid)
-            st = await self.nanit.start_sting(baby)
+            self._breathing_sweeping.add(baby.uid)
+            try:
+                self._breathing_state[baby.uid] = "searching"
+                self._breathing_bpm[baby.uid] = None
+                self._breathing_updated_at[baby.uid] = datetime.now(timezone.utc)
+                await self._push_monitor_presence(baby.uid)
+                st = await self.nanit.start_sting(baby)
+            finally:
+                self._breathing_sweeping.discard(baby.uid)
             now = datetime.now(timezone.utc)
             if st is not None and st.active:
                 self._breathing_state[baby.uid] = "monitoring"
                 self._breathing_bpm[baby.uid] = st.bpm
                 self._breathing_started_at[baby.uid] = st.started_at or now
                 self._breathing_updated_at[baby.uid] = st.updated_at or now
+                self.out(f"Breathing monitor locked on (point={st.point}, bpm={st.bpm}).")
                 await self._push_monitor_presence(baby.uid)
                 return "monitoring"
             # Not in view (or init failed): camera already exited cleanly with zero false alarms.
@@ -889,6 +897,7 @@ class MonitorStreamer:
             self._breathing_bpm[baby.uid] = None
             self._breathing_started_at[baby.uid] = None
             self._breathing_updated_at[baby.uid] = now
+            self.out("Breathing Wear not in view after crib sweep.")
             await self._push_monitor_presence(baby.uid)
             return "not_in_view"
 
@@ -915,6 +924,8 @@ class MonitorStreamer:
             except Exception:
                 st = None
             if st is not None:
+                if st.init_failed and self._breathing_state.get(baby.uid) != "not_in_view":
+                    st = nanit.StingStatus(code=nanit.STING_STATE_STOPPED)
                 self._on_camera_sting(baby.uid, st)
 
     def _apply_crib_presence_local(

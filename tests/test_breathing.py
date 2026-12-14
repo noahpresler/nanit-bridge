@@ -219,6 +219,51 @@ class TestBreathingStreamer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reading_calls[0]["readings"][0]["value"], 30.0)
         self.assertEqual(reading_calls[1]["readings"][0]["value"], 29.0)
 
+    async def test_intermediate_sweep_misses_do_not_prematurely_report_not_in_view(self):
+        baby = nanit.Baby(uid="b1", name="Nora", camera_uid="CAM1")
+        fake_nanit = _FakeNanit()
+        fake_client = _FakeClient()
+
+        async def sweeping_start(_baby):
+            # Simulate point #1 missing (code=9) before point #2 locks on (code=2)
+            fake_nanit._sting_cb("b1", nanit.StingStatus(code=nanit.STING_STATE_INIT_FAILED, reason="Stopped because init failed"))
+            await asyncio.sleep(0.02)
+            return nanit.StingStatus(code=nanit.STING_STATE_MONITORING, bpm=30, point=(440, 620))
+
+        fake_nanit.start_sting = sweeping_start
+        ms = streamer.MonitorStreamer(
+            fake_nanit, fake_client, {"b1": "child-1"},
+            snapshot_only=True, breathing_enabled=True,
+        )
+        ms.set_babies([baby])
+        await ms.register_all()
+        fake_client.calls.clear()
+
+        result = await ms.start_breathing(baby)
+        self.assertEqual(result, "monitoring")
+        pushed_states = [
+            b.get("breathing_state")
+            for m, p, b in fake_client.calls
+            if m == "POST" and p == "/monitors"
+        ]
+        self.assertNotIn("not_in_view", pushed_states)
+        self.assertEqual(pushed_states[0], "searching")
+        self.assertEqual(pushed_states[-1], "monitoring")
+
+    async def test_passive_refresh_maps_stale_init_failed_to_off(self):
+        baby = nanit.Baby(uid="b1", name="Nora", camera_uid="CAM1")
+        fake_nanit = _FakeNanit()
+        fake_nanit.current_status = nanit.StingStatus(code=nanit.STING_STATE_INIT_FAILED, reason="Stopped because init failed")
+        fake_client = _FakeClient()
+        ms = streamer.MonitorStreamer(
+            fake_nanit, fake_client, {"b1": "child-1"},
+            snapshot_only=True, breathing_enabled=True,
+        )
+        ms.set_babies([baby])
+        await ms.register_all()
+        await ms.refresh_breathing_status()
+        self.assertEqual(ms._breathing_state.get("b1"), "off")
+
 
 if __name__ == "__main__":
     unittest.main()
