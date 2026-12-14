@@ -105,6 +105,262 @@ class Baby:
     camera_uid: str
 
 
+# -- STING (Nanit Breathing Motion Monitoring) wire protocol --------------------------------
+
+REQ_PUT_STING_START = 30
+REQ_PUT_STING_STOP = 31
+REQ_PUT_STING_STATUS = 32
+REQ_GET_STING_STATUS = 36
+
+STING_STATE_STARTING = 1
+STING_STATE_MONITORING = 2
+STING_STATE_SEARCHING = 5
+STING_STATE_STOPPED = 6
+STING_STATE_IDLE = 7
+STING_STATE_INIT_FAILED = 9
+
+# 5-point crib sweep in Nanit's 1280x960 detector space (center first, then 4 crib quadrants).
+STING_SWEEP_POINTS: tuple[tuple[int, int], ...] = (
+    (640, 480),
+    (440, 360),
+    (840, 360),
+    (440, 620),
+    (840, 620),
+)
+
+
+@dataclass(frozen=True)
+class StingStatus:
+    """Decoded Nanit camera STING (breathing monitor) status."""
+    code: int
+    bpm: int | None = None
+    point: tuple[int, int] | None = None
+    session_id: str | None = None
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+    reason: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.code == STING_STATE_MONITORING
+
+    @property
+    def searching(self) -> bool:
+        return self.code in (STING_STATE_STARTING, STING_STATE_SEARCHING)
+
+    @property
+    def init_failed(self) -> bool:
+        return self.code == STING_STATE_INIT_FAILED
+
+    @property
+    def state_name(self) -> str:
+        if self.code == STING_STATE_MONITORING:
+            return "monitoring"
+        if self.code in (STING_STATE_STARTING, STING_STATE_SEARCHING):
+            return "searching"
+        if self.code == STING_STATE_INIT_FAILED:
+            return "not_in_view"
+        return "off"
+
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    res, shift = 0, 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("varint overflow")
+    raise ValueError("truncated varint")
+
+
+def _decode_wire(buf: bytes) -> list[tuple[int, int, Any]]:
+    """Decode one level of raw protobuf wire fields as `(field_num, wire_type, raw_value)`."""
+    pos, n = 0, len(buf)
+    out: list[tuple[int, int, Any]] = []
+    while pos < n:
+        tag, pos = _decode_varint(buf, pos)
+        fnum, wtype = tag >> 3, tag & 7
+        if wtype == 0:
+            val, pos = _decode_varint(buf, pos)
+            out.append((fnum, 0, val))
+        elif wtype == 1:
+            if pos + 8 > n:
+                raise ValueError("truncated fixed64")
+            out.append((fnum, 1, buf[pos:pos + 8]))
+            pos += 8
+        elif wtype == 2:
+            ln, pos = _decode_varint(buf, pos)
+            if pos + ln > n:
+                raise ValueError("truncated length-delimited")
+            out.append((fnum, 2, buf[pos:pos + ln]))
+            pos += ln
+        elif wtype == 5:
+            if pos + 4 > n:
+                raise ValueError("truncated fixed32")
+            out.append((fnum, 5, buf[pos:pos + 4]))
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wtype}")
+    return out
+
+
+def _field_bytes(fnum: int, data: bytes) -> bytes:
+    return _encode_varint((fnum << 3) | 2) + _encode_varint(len(data)) + data
+
+
+def _encode_point(x: int, y: int) -> bytes:
+    return b"\x08" + _encode_varint(int(x)) + b"\x10" + _encode_varint(int(y))
+
+
+def _encode_ws_request(request_id: int, request_type: int, extra: bytes = b"") -> bytes:
+    req = b"\x08" + _encode_varint(request_id) + b"\x10" + _encode_varint(request_type) + extra
+    return b"\x08\x01" + _field_bytes(2, req)
+
+
+def encode_get_sting_status(request_id: int) -> bytes:
+    return _encode_ws_request(request_id, REQ_GET_STING_STATUS)
+
+
+def encode_sting_stop(request_id: int) -> bytes:
+    return _encode_ws_request(request_id, REQ_PUT_STING_STOP)
+
+
+def encode_sting_start(request_id: int, point: tuple[int, int] | None = None) -> bytes:
+    inner = _field_bytes(5, _encode_point(point[0], point[1])) if point is not None else b""
+    return _encode_ws_request(request_id, REQ_PUT_STING_START, _field_bytes(22, inner))
+
+
+def parse_sting_status_bytes(payload: bytes) -> StingStatus | None:
+    """Parse a raw `StingStatus` submessage (Response.field 21 or Request.field 23)."""
+    try:
+        fields = _decode_wire(payload)
+    except ValueError:
+        return None
+    code: int | None = None
+    bpm: int | None = None
+    point: tuple[int, int] | None = None
+    session_id: str | None = None
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+    reason: str | None = None
+    for fnum, wtype, val in fields:
+        if fnum == 1 and wtype == 0:
+            code = int(val)
+        elif fnum == 5 and wtype == 2:
+            try:
+                pfields = dict((pf, pv) for pf, pw, pv in _decode_wire(val) if pw == 0)
+                if 1 in pfields and 2 in pfields:
+                    point = (int(pfields[1]), int(pfields[2]))
+            except ValueError:
+                pass
+        elif fnum == 7 and wtype == 2:
+            try:
+                reason = val.decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        elif fnum == 8 and wtype == 0 and val > 1_000_000_000:
+            updated_at = datetime.fromtimestamp(int(val), tz=timezone.utc)
+        elif fnum == 9 and wtype == 2:
+            try:
+                s = val.decode("utf-8", errors="replace")
+                if s:
+                    session_id = s
+            except Exception:
+                pass
+        elif fnum == 10 and wtype == 0 and 0 < int(val) <= 150:
+            bpm = int(val)
+        elif fnum == 14 and wtype == 0 and val > 1_000_000_000:
+            started_at = datetime.fromtimestamp(int(val), tz=timezone.utc)
+    if code is None:
+        return None
+    return StingStatus(
+        code=code,
+        bpm=bpm,
+        point=point,
+        session_id=session_id,
+        started_at=started_at,
+        updated_at=updated_at,
+        reason=reason,
+    )
+
+
+def decode_sting_frame(raw: bytes) -> tuple[str, int, int, int | None, StingStatus | None] | None:
+    """Inspect a raw camera WebSocket Message frame for STING pushes or responses.
+
+    Returns `(kind, request_id, request_type, status_code, sting_status)` where
+    `kind` is `'push'` or `'response'`, or `None` for non-STING frames.
+    """
+    try:
+        top = _decode_wire(raw)
+    except ValueError:
+        return None
+    msg_type: int | None = None
+    req_bytes: bytes | None = None
+    resp_bytes: bytes | None = None
+    for fnum, wtype, val in top:
+        if fnum == 1 and wtype == 0:
+            msg_type = int(val)
+        elif fnum == 2 and wtype == 2:
+            req_bytes = val
+        elif fnum == 3 and wtype == 2:
+            resp_bytes = val
+    if msg_type == 1 and req_bytes is not None:
+        try:
+            rfields = _decode_wire(req_bytes)
+        except ValueError:
+            return None
+        rid, rtype, st_bytes = 0, 0, None
+        for fnum, wtype, val in rfields:
+            if fnum == 1 and wtype == 0:
+                rid = int(val)
+            elif fnum == 2 and wtype == 0:
+                rtype = int(val)
+            elif fnum == 23 and wtype == 2:
+                st_bytes = val
+        if rtype != REQ_PUT_STING_STATUS or st_bytes is None:
+            return None
+        return ("push", rid, rtype, None, parse_sting_status_bytes(st_bytes))
+    if msg_type == 2 and resp_bytes is not None:
+        try:
+            rfields = _decode_wire(resp_bytes)
+        except ValueError:
+            return None
+        rid, rtype, scode, st_bytes = 0, 0, None, None
+        for fnum, wtype, val in rfields:
+            if fnum == 1 and wtype == 0:
+                rid = int(val)
+            elif fnum == 2 and wtype == 0:
+                rtype = int(val)
+            elif fnum == 3 and wtype == 0:
+                scode = int(val)
+            elif fnum == 21 and wtype == 2:
+                st_bytes = val
+        if rtype not in (REQ_PUT_STING_START, REQ_PUT_STING_STOP, REQ_GET_STING_STATUS):
+            return None
+        st = parse_sting_status_bytes(st_bytes) if st_bytes is not None else None
+        return ("response", rid, rtype, scode, st)
+    return None
+
+
 class Nanit:
     """One signed-in Nanit account. Async; owns an aiohttp session and aionanit's client.
 
@@ -122,10 +378,21 @@ class Nanit:
         self._night_vision: dict[str, bool] = {}
         self._motion_alert_active: dict[str, bool] = {}
         self._on_motion: Callable[[str, datetime], None] | None = None
+        self._on_sting: Callable[[str, StingStatus], None] | None = None
+        self._sting_status: dict[str, StingStatus] = {}
+        self._sting_last_point: dict[str, tuple[int, int]] = {}
+        self._sting_req_id: int = 90000
+        self._sting_pending: dict[int, asyncio.Future[tuple[int | None, StingStatus | None]]] = {}
+        self._sting_waiters: dict[str, list[asyncio.Queue[StingStatus]]] = {}
+        self._sting_wrapped_cams: set[str] = set()
 
     def set_motion_callback(self, callback: Callable[[str, datetime], None] | None) -> None:
         """Register a callback invoked on real-time camera motion_alert transitions (`(baby_uid, utc_time)`)."""
         self._on_motion = callback
+
+    def set_sting_callback(self, callback: Callable[[str, StingStatus], None] | None) -> None:
+        """Register a callback invoked on real-time breathing monitor (STING) status pushes."""
+        self._on_sting = callback
 
     # -- lifecycle ---------------------------------------------------------------------------
 
@@ -238,7 +505,169 @@ class Nanit:
                 await asyncio.wait_for(cam.async_start(), 30)
                 self._cameras[baby.camera_uid] = cam
                 self._subscribe_camera_motion(baby, cam)
+                self._attach_sting_hook(baby, cam)
             return cam
+
+    def _attach_sting_hook(self, baby: Baby, cam: Any) -> None:
+        """Tap raw incoming camera WebSocket bytes to observe STING pushes and responses."""
+        if baby.camera_uid in self._sting_wrapped_cams:
+            return
+        transport = getattr(cam, "_transport", None)
+        orig = getattr(transport, "_on_message", None)
+        if transport is None or not callable(orig):
+            return
+
+        def _wrapped(data: bytes) -> None:
+            try:
+                decoded = decode_sting_frame(data)
+            except Exception:
+                decoded = None
+            if decoded is not None:
+                kind, rid, _rtype, scode, st = decoded
+                if kind == "response":
+                    fut = self._sting_pending.pop(rid, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result((scode, st))
+                if st is not None:
+                    self._record_sting_status(baby.uid, st)
+            orig(data)
+
+        transport._on_message = _wrapped
+        self._sting_wrapped_cams.add(baby.camera_uid)
+
+    def _record_sting_status(self, baby_uid: str, st: StingStatus) -> None:
+        self._sting_status[baby_uid] = st
+        if st.active and st.point is not None:
+            self._sting_last_point[baby_uid] = st.point
+        for q in list(self._sting_waiters.get(baby_uid) or ()):
+            try:
+                q.put_nowait(st)
+            except Exception:
+                pass
+        if self._on_sting is not None:
+            try:
+                self._on_sting(baby_uid, st)
+            except Exception:
+                pass
+
+    async def _send_sting_request(
+        self,
+        baby: Baby,
+        build_frame: Callable[[int], bytes],
+        *,
+        timeout: float = 10.0,
+    ) -> tuple[int | None, StingStatus | None]:
+        cam = await self._camera(baby)
+        if cam is None:
+            return None, None
+        transport = getattr(cam, "_transport", None)
+        if transport is None or not getattr(transport, "connected", False):
+            return None, None
+        self._sting_req_id += 1
+        rid = self._sting_req_id
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[int | None, StingStatus | None]] = loop.create_future()
+        self._sting_pending[rid] = fut
+        try:
+            await transport.async_send(build_frame(rid))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            return None, None
+        finally:
+            self._sting_pending.pop(rid, None)
+
+    async def get_sting_status(self, baby: Baby) -> StingStatus | None:
+        """Query the camera's current breathing monitor status (`GET_STING_STATUS`)."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "get_sting_status", None)
+            return await _maybe_await(fn(baby)) if callable(fn) else None
+        if not baby.camera_uid or self._client is None:
+            return None
+        scode, st = await self._send_sting_request(baby, encode_get_sting_status, timeout=10.0)
+        if scode == 200 and st is not None:
+            return st
+        return self._sting_status.get(baby.uid)
+
+    async def stop_sting(self, baby: Baby) -> bool:
+        """Stop Nanit's breathing monitor (`PUT_STING_STOP`)."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "stop_sting", None)
+            return bool(await _maybe_await(fn(baby))) if callable(fn) else False
+        if not baby.camera_uid or self._client is None:
+            return False
+        scode, _ = await self._send_sting_request(baby, encode_sting_stop, timeout=10.0)
+        return scode == 200
+
+    async def start_sting(
+        self,
+        baby: Baby,
+        *,
+        points: list[tuple[int, int]] | None = None,
+        per_point_timeout: float = 7.0,
+    ) -> StingStatus | None:
+        """Start Nanit's breathing monitor (`PUT_STING_START`), sweeping the crib if needed.
+
+        Tries the last locked band position first (if known), then falls back to `STING_SWEEP_POINTS`.
+        Returns the locked `StingStatus` (`active=True`), or the final `not_in_view` (`init_failed`)
+        status if no Breathing Wear pattern was found in view.
+        """
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "start_sting", None)
+            return await _maybe_await(fn(baby)) if callable(fn) else None
+        if not baby.camera_uid or self._client is None:
+            return None
+
+        # If already monitoring, return the live status immediately.
+        cur = await self.get_sting_status(baby)
+        if cur is not None and cur.active:
+            return cur
+
+        if points is not None:
+            candidates = list(points)
+        else:
+            candidates = []
+            cached = self._sting_last_point.get(baby.uid)
+            if cached is not None:
+                candidates.append(cached)
+            for pt in STING_SWEEP_POINTS:
+                if pt not in candidates:
+                    candidates.append(pt)
+
+        q: asyncio.Queue[StingStatus] = asyncio.Queue()
+        self._sting_waiters.setdefault(baby.uid, []).append(q)
+        last_status: StingStatus | None = None
+        try:
+            for pt in candidates:
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except Exception:
+                        break
+                scode, _ = await self._send_sting_request(
+                    baby, lambda rid, p=pt: encode_sting_start(rid, p), timeout=8.0
+                )
+                if scode != 200:
+                    continue
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + per_point_timeout
+                while True:
+                    rem = deadline - loop.time()
+                    if rem <= 0:
+                        break
+                    try:
+                        st = await asyncio.wait_for(q.get(), timeout=rem)
+                    except asyncio.TimeoutError:
+                        break
+                    last_status = st
+                    if st.active:
+                        return st
+                    if st.init_failed or st.code == STING_STATE_STOPPED:
+                        break
+            return last_status or StingStatus(code=STING_STATE_INIT_FAILED, reason="Breathing Wear not in view")
+        finally:
+            waiters = self._sting_waiters.get(baby.uid)
+            if waiters and q in waiters:
+                waiters.remove(q)
 
     def _subscribe_camera_motion(self, baby: Baby, cam: Any) -> None:
         """Listen on the open camera WebSocket for real-time motion_alert transitions."""
