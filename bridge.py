@@ -1223,6 +1223,10 @@ async def wait_for_next(client: Client, seconds: float, state: dict) -> str:
             continue
         if res.get("woken"):
             return str(res.get("reason") or "woken")
+    if (left := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(left)
+    else:
+        await asyncio.sleep(0)
     return "timeout"
 
 
@@ -1379,7 +1383,12 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
         while True:
             if time.monotonic() >= next_sync_at:
                 _trigger_sync()
-            wait = max(1.0, next_sync_at - time.monotonic())
+            if sync_task is not None and not sync_task.done() and time.monotonic() >= next_sync_at - 1.5:
+                # Sync is still in flight past its deadline (sync_again is set); keep long-polling
+                # /wait so monitor/app wakes still arrive immediately instead of spinning on 1s waits.
+                wait = 25.0
+            else:
+                wait = max(1.0, next_sync_at - time.monotonic())
             why = await wait_for_next(client, wait, state)
             if why == "timeout":
                 if time.monotonic() >= next_sync_at - 1.5:

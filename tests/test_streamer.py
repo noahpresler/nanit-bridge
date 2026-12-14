@@ -1079,6 +1079,65 @@ class StreamerTests(unittest.TestCase):
         self.assertFalse(ms.has_active_streams)
         self.assertEqual(len(backend.stop_calls), 1)
 
+    def test_watch_does_not_spin_when_sync_runs_past_next_sync_at(self):
+        """Regression: if sync_once takes longer than next_interval, watch must keep polling /wait and yield."""
+        wait_urls = []
+        sync_runs = 0
+        release_first_sync = asyncio.Event()
+        second_sync_done = asyncio.Event()
+        loop_ref: list[asyncio.AbstractEventLoop] = []
+
+        def handler(method, path, body, headers):
+            if path.startswith("/wait"):
+                wait_urls.append(path)
+                if len(wait_urls) == 1:
+                    # First /wait returns with woken=False; watch stays in long-poll rather than spinning.
+                    return Resp(200, {"woken": False})
+                if len(wait_urls) == 2:
+                    # Release the slow in-flight sync so it completes and runs the coalesced follow-up sync.
+                    loop_ref[0].call_soon_threadsafe(release_first_sync.set)
+                    return Resp(200, {"woken": True, "reason": "app_opened"})
+                if second_sync_done.is_set():
+                    raise KeyboardInterrupt()
+                return Resp(200, {"woken": False})
+            return Resp(200, {"results": [], "saved": 0, "received": 0})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+        ms, n, _, _, _, _ = self._make_streamer(backend, http)
+
+        async def slow_sync_once(*args, **kwargs):
+            nonlocal sync_runs
+            sync_runs += 1
+            if sync_runs == 1:
+                await release_first_sync.wait()
+            else:
+                second_sync_done.set()
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+
+            async def run():
+                loop_ref.append(asyncio.get_running_loop())
+                with (
+                    mock.patch.object(bridge, "sync_once", side_effect=slow_sync_once),
+                    mock.patch.object(bridge, "next_interval", return_value=0),
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        await asyncio.wait_for(
+                            bridge.watch(n, make_client(http), {}, state_path, {BABY.uid: CHILD}, monitor=ms),
+                            timeout=5.0,
+                        )
+
+            asyncio.run(run())
+
+        self.assertGreaterEqual(len(wait_urls), 2)
+        self.assertRegex(wait_urls[0], r"timeout=2[45]")
+        self.assertRegex(wait_urls[1], r"timeout=2[45]")
+        self.assertGreaterEqual(sync_runs, 2)
+        self.assertTrue(second_sync_done.is_set())
+
     def test_watch_coalesces_multiple_app_opened_wakes_into_single_followup_sync(self):
         wait_calls = 0
         sync_runs = 0
