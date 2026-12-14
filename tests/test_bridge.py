@@ -293,6 +293,28 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(out, "timeout")
         self.assertTrue(state["wait_unsupported"])
 
+    def test_wait_yields_and_sleeps_for_sub_second_wait(self):
+        http = FakeHttp()
+        ran_other_task = False
+
+        async def run():
+            async def other():
+                nonlocal ran_other_task
+                ran_other_task = True
+
+            task = bridge.asyncio.create_task(other())
+            out = await bridge.wait_for_next(client(http), 0.05, {})
+            await task
+            return out
+
+        t0 = bridge.time.monotonic()
+        out = bridge.asyncio.run(run())
+        elapsed = bridge.time.monotonic() - t0
+        self.assertEqual(out, "timeout")
+        self.assertTrue(ran_other_task)
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertEqual(len(http.calls), 0)
+
 
 class CheckTests(unittest.TestCase):
     def test_refuses_undeclared_metric_free_text_and_bad_kind(self):
