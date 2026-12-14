@@ -553,6 +553,8 @@ class MonitorStreamer:
         local_listen_delay: float = LOCAL_RTMP_LISTEN_DELAY,
         local_player_open_timeout: float = LOCAL_PLAYER_OPEN_TIMEOUT,
         local_rtmp_cooldown: float = LOCAL_RTMP_COOLDOWN,
+        breathing_enabled: bool | None = None,
+        breathing_auto_start: bool | None = None,
     ):
         self.nanit = nanit_client
         self.client = client
@@ -606,8 +608,22 @@ class MonitorStreamer:
         self._last_sent_crib: dict[str, tuple[str | None, str | None]] = {}
         self._crib_fields_supported: bool = True
         self._last_motion_push_mono: dict[str, float] = {}
+        self._motion_push_debounce: float = 30.0
         self.motion_push_debounce: float = 30.0
         self.removal_motion_grace: timedelta = timedelta(seconds=60)
+
+        self._breathing_enabled_override = breathing_enabled
+        self._breathing_auto_start_override = breathing_auto_start
+        self._breathing_fields_supported: bool = True
+        self._breathing_state: dict[str, str] = {}
+        self._breathing_bpm: dict[str, int | None] = {}
+        self._breathing_started_at: dict[str, datetime | None] = {}
+        self._breathing_updated_at: dict[str, datetime | None] = {}
+        self._last_breathing_push_mono: dict[str, float] = {}
+        self._last_breathing_reading_bucket: dict[str, int] = {}
+        self._breathing_locks: dict[str, asyncio.Lock] = {}
+        self._handled_breathing_cmds: dict[str, tuple[str, str]] = {}
+        self.breathing_push_debounce: float = 15.0
 
         self._upstreams: dict[str, _Upstream] = {}
         self._session_to_baby: dict[str, str] = {}
@@ -619,6 +635,23 @@ class MonitorStreamer:
         set_motion_cb = getattr(self.nanit, "set_motion_callback", None)
         if callable(set_motion_cb):
             set_motion_cb(self._on_camera_motion)
+        set_sting_cb = getattr(self.nanit, "set_sting_callback", None)
+        if callable(set_sting_cb):
+            set_sting_cb(self._on_camera_sting)
+
+    @property
+    def breathing_enabled(self) -> bool:
+        if self._breathing_enabled_override is not None:
+            return bool(self._breathing_enabled_override)
+        return os.environ.get("NANIT_BREATHING", "0") == "1"
+
+    @property
+    def breathing_auto_start(self) -> bool:
+        if not self.breathing_enabled:
+            return False
+        if self._breathing_auto_start_override is not None:
+            return bool(self._breathing_auto_start_override)
+        return os.environ.get("NANIT_BREATHING_AUTO_START", "0") == "1"
 
     @property
     def video_capable(self) -> bool:
@@ -755,6 +788,135 @@ class MonitorStreamer:
         msg = str(exc).lower()
         return "unknown field" in msg and ("crib_state" in msg or "crib_activity_at" in msg)
 
+    def _is_unknown_breathing_field_error(self, exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return (
+            ("unknown field" in msg and "breathing_" in msg)
+            or ("capabilities" in msg and "breathing" in msg)
+        )
+
+    def _breathing_lock(self, baby_uid: str) -> asyncio.Lock:
+        lock = self._breathing_locks.get(baby_uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._breathing_locks[baby_uid] = lock
+        return lock
+
+    def _on_camera_sting(self, baby_uid: str, st: nanit.StingStatus) -> None:
+        """Handle real-time camera STING (breathing monitor) status pushes."""
+        if not baby_uid or not self.breathing_enabled:
+            return
+        prev_state = self._breathing_state.get(baby_uid)
+        new_state = st.state_name
+        # Preserve explicit `not_in_view` while sweep finishes unless we locked on or explicitly stopped.
+        self._breathing_state[baby_uid] = new_state
+        self._breathing_bpm[baby_uid] = st.bpm if st.active else None
+        if st.started_at is not None and st.active:
+            self._breathing_started_at[baby_uid] = st.started_at
+        elif new_state in ("off", "not_in_view"):
+            self._breathing_started_at[baby_uid] = None
+        self._breathing_updated_at[baby_uid] = st.updated_at or datetime.now(timezone.utc)
+
+        if self.disabled or not self._registered or not self._breathing_fields_supported:
+            return
+
+        now_mono = time.monotonic()
+        last_push = self._last_breathing_push_mono.get(baby_uid)
+        state_changed = new_state != prev_state
+        should_push_monitor = state_changed or last_push is None or (now_mono - last_push >= self.breathing_push_debounce)
+        if should_push_monitor:
+            self._last_breathing_push_mono[baby_uid] = now_mono
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                loop.create_task(self._push_monitor_presence(baby_uid))
+
+        if st.active and st.bpm is not None and st.bpm > 0:
+            at = st.updated_at or datetime.now(timezone.utc)
+            bucket = int(at.timestamp()) // 60
+            if self._last_breathing_reading_bucket.get(baby_uid) != bucket:
+                self._last_breathing_reading_bucket[baby_uid] = bucket
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(self._push_breathing_reading(baby_uid, st.bpm, at))
+
+    async def _push_breathing_reading(self, baby_uid: str, bpm: int, at: datetime) -> None:
+        child_id = self.children.get(baby_uid) or self.children.get("*")
+        if not child_id:
+            return
+        bucket = int(at.timestamp()) // 60
+        row = {
+            "source_event_id": f"nanit:{baby_uid}:breathing:{bucket}",
+            "child_id": child_id,
+            "metric": "breathing_rate",
+            "recorded_at": _iso(at),
+            "value": float(bpm),
+            "unit": "breaths/min",
+        }
+        try:
+            key = f"nanit-breathing-{child_id}-{bucket}"
+            await asyncio.to_thread(self.client.request, "POST", "/readings", {"readings": [row]}, key)
+        except Exception:
+            pass
+
+    async def start_breathing(self, baby: nanit.Baby, *, auto: bool = False) -> str:
+        """Start Nanit's breathing monitor for `baby` and push status updates to Miara."""
+        if not self.breathing_enabled:
+            return "off"
+        async with self._breathing_lock(baby.uid):
+            if self._breathing_state.get(baby.uid) == "monitoring":
+                return "monitoring"
+            self._breathing_state[baby.uid] = "searching"
+            self._breathing_bpm[baby.uid] = None
+            self._breathing_updated_at[baby.uid] = datetime.now(timezone.utc)
+            await self._push_monitor_presence(baby.uid)
+            st = await self.nanit.start_sting(baby)
+            now = datetime.now(timezone.utc)
+            if st is not None and st.active:
+                self._breathing_state[baby.uid] = "monitoring"
+                self._breathing_bpm[baby.uid] = st.bpm
+                self._breathing_started_at[baby.uid] = st.started_at or now
+                self._breathing_updated_at[baby.uid] = st.updated_at or now
+                await self._push_monitor_presence(baby.uid)
+                return "monitoring"
+            # Not in view (or init failed): camera already exited cleanly with zero false alarms.
+            self._breathing_state[baby.uid] = "not_in_view"
+            self._breathing_bpm[baby.uid] = None
+            self._breathing_started_at[baby.uid] = None
+            self._breathing_updated_at[baby.uid] = now
+            await self._push_monitor_presence(baby.uid)
+            return "not_in_view"
+
+    async def stop_breathing(self, baby: nanit.Baby) -> bool:
+        """Stop Nanit's breathing monitor for `baby` and report `off` to Miara."""
+        if not self.breathing_enabled:
+            return False
+        async with self._breathing_lock(baby.uid):
+            ok = await self.nanit.stop_sting(baby)
+            self._breathing_state[baby.uid] = "off"
+            self._breathing_bpm[baby.uid] = None
+            self._breathing_started_at[baby.uid] = None
+            self._breathing_updated_at[baby.uid] = datetime.now(timezone.utc)
+            await self._push_monitor_presence(baby.uid)
+            return ok
+
+    async def refresh_breathing_status(self) -> None:
+        """Poll `GET_STING_STATUS` for mapped babies when breathing is enabled."""
+        if not self.breathing_enabled or self.disabled:
+            return
+        for baby, _child_id in self._mapped_pairs():
+            try:
+                st = await self.nanit.get_sting_status(baby)
+            except Exception:
+                st = None
+            if st is not None:
+                self._on_camera_sting(baby.uid, st)
+
     def _apply_crib_presence_local(
         self,
         baby_uid: str,
@@ -821,7 +983,26 @@ class MonitorStreamer:
         status: str = "online",
     ) -> int:
         """Update crib presence from a feed sync and push `POST /monitors` only for babies that changed."""
+        prev_crib = dict(self._crib_state)
         self.set_crib_presence(presence_by_baby)
+        if self.breathing_enabled:
+            for baby_uid, (new_state, _act, _rem) in presence_by_baby.items():
+                old_state = prev_crib.get(baby_uid)
+                if new_state == "empty" and self._breathing_state.get(baby_uid) == "not_in_view":
+                    self._breathing_state[baby_uid] = "off"
+                    self._breathing_updated_at[baby_uid] = datetime.now(timezone.utc)
+                elif (
+                    self.breathing_auto_start
+                    and new_state == "in_crib"
+                    and old_state != "in_crib"
+                    and self._breathing_state.get(baby_uid) not in ("monitoring", "searching")
+                ):
+                    baby = self._babies.get(baby_uid)
+                    if baby is not None:
+                        try:
+                            asyncio.get_running_loop().create_task(self.start_breathing(baby, auto=True))
+                        except RuntimeError:
+                            pass
         if self.disabled:
             return 0
         pairs = self._mapped_pairs()
@@ -854,6 +1035,8 @@ class MonitorStreamer:
     ) -> bool:
         use_video = self.video_capable
         capabilities = ["video", "audio", "snapshot"] if use_video else ["snapshot"]
+        if self.breathing_enabled and self._breathing_fields_supported:
+            capabilities.append("breathing")
         transport = "webrtc_signaled" if use_video else "snapshot_only"
         body: dict[str, Any] = {
             "child_id": child_id,
@@ -872,6 +1055,14 @@ class MonitorStreamer:
         if self._crib_fields_supported and (crib_state is not None or crib_act_iso is not None):
             body["crib_state"] = crib_state
             body["crib_activity_at"] = crib_act_iso
+        if self.breathing_enabled and self._breathing_fields_supported:
+            body["breathing_state"] = self._breathing_state.get(baby.uid, "off")
+            body["breathing_bpm"] = self._breathing_bpm.get(baby.uid)
+            b_start = self._breathing_started_at.get(baby.uid)
+            body["breathing_started_at"] = _iso(b_start) if b_start is not None else None
+            b_upd = self._breathing_updated_at.get(baby.uid)
+            body["breathing_updated_at"] = _iso(b_upd) if b_upd is not None else None
+            body["breathing_auto_start"] = self.breathing_auto_start
         key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
         try:
             await asyncio.to_thread(self.client.request, "POST", "/monitors", body, key)
@@ -879,6 +1070,18 @@ class MonitorStreamer:
                 self._last_sent_crib[baby.uid] = (crib_state, crib_act_iso)
             return True
         except Exception as exc:
+            if self._breathing_fields_supported and self._is_unknown_breathing_field_error(exc):
+                self._breathing_fields_supported = False
+                body["capabilities"] = [c for c in body["capabilities"] if c != "breathing"]
+                for k in ("breathing_state", "breathing_bpm", "breathing_started_at", "breathing_updated_at", "breathing_auto_start"):
+                    body.pop(k, None)
+                fallback_key = f"nanit-monitor-{child_id}-{uuid.uuid4().hex[:12]}"
+                try:
+                    await asyncio.to_thread(self.client.request, "POST", "/monitors", body, fallback_key)
+                    return True
+                except Exception as exc2:
+                    self._handle_monitor_error(exc2, "registration")
+                    return False
             if self._crib_fields_supported and self._is_unknown_crib_field_error(exc):
                 # Older Miara server that doesn't know crib_state / crib_activity_at yet: fall back cleanly.
                 self._crib_fields_supported = False
@@ -1754,6 +1957,30 @@ class MonitorStreamer:
                 *(self._handle_requested_session(session, ice_servers) for session in requested),
                 return_exceptions=True,
             )
+
+        # Handle remote breathing monitor start/stop requests when opted in.
+        breathing_cmds = res.get("breathing_commands") or []
+        if self.breathing_enabled and breathing_cmds:
+            tasks = []
+            for cmd in breathing_cmds:
+                child_id = str(cmd.get("child_id") or "").lower()
+                desired = str(cmd.get("desired") or "").lower()
+                requested_at = str(cmd.get("requested_at") or "")
+                if not child_id or desired not in ("on", "off"):
+                    continue
+                sig = (desired, requested_at)
+                if self._handled_breathing_cmds.get(child_id) == sig:
+                    continue
+                baby = self._babies_by_child.get(child_id)
+                if baby is None:
+                    continue
+                self._handled_breathing_cmds[child_id] = sig
+                if desired == "on":
+                    tasks.append(self.start_breathing(baby, auto=False))
+                else:
+                    tasks.append(self.stop_breathing(baby))
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def reconcile_loop(self) -> None:
         """Periodically reconcile active sessions every `reconcile_interval`s while streaming."""

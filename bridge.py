@@ -1182,6 +1182,8 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
     if monitor is not None:
         monitor.set_babies(babies)
         await monitor.sync_crib_presence(presence_by_baby)
+        if monitor.breathing_enabled:
+            await monitor.refresh_breathing_status()
         prev_sleeping = monitor.sleeping_babies
         monitor.set_sleeping_babies(cur_sleeping)
         newly_asleep = cur_sleeping - prev_sleeping
@@ -1294,6 +1296,16 @@ async def handle_wake(
             monitor.push_room_readings(now=now),
             return_exceptions=True,
         )
+        return False
+    if why in ("breathing_start", "breathing_stop"):
+        action = "start" if why == "breathing_start" else "stop"
+        print(f"{stamp()} Miara asked to {action} breathing monitor.")
+        if not monitor._babies:
+            try:
+                monitor.set_babies(await n.babies())
+            except Exception:
+                pass
+        await monitor.reconcile_sessions()
         return False
     if why in ("app_opened", "woken"):
         print(f"{stamp()} Miara asked for fresh data.")
