@@ -384,6 +384,7 @@ class Nanit:
         self._sting_req_id: int = 90000
         self._sting_pending: dict[int, asyncio.Future[tuple[int | None, StingStatus | None]]] = {}
         self._sting_waiters: dict[str, list[asyncio.Queue[StingStatus]]] = {}
+        self._sting_sweeping: set[str] = set()
         self._sting_wrapped_cams: set[str] = set()
 
     def set_motion_callback(self, callback: Callable[[str, datetime], None] | None) -> None:
@@ -528,7 +529,7 @@ class Nanit:
                     fut = self._sting_pending.pop(rid, None)
                     if fut is not None and not fut.done():
                         fut.set_result((scode, st))
-                if st is not None:
+                elif st is not None:
                     self._record_sting_status(baby.uid, st)
             orig(data)
 
@@ -545,6 +546,8 @@ class Nanit:
             except Exception:
                 pass
         if self._on_sting is not None:
+            if baby_uid in self._sting_sweeping and not st.active:
+                return
             try:
                 self._on_sting(baby_uid, st)
             except Exception:
@@ -617,26 +620,27 @@ class Nanit:
         if not baby.camera_uid or self._client is None:
             return None
 
-        # If already monitoring, return the live status immediately.
-        cur = await self.get_sting_status(baby)
-        if cur is not None and cur.active:
-            return cur
-
-        if points is not None:
-            candidates = list(points)
-        else:
-            candidates = []
-            cached = self._sting_last_point.get(baby.uid)
-            if cached is not None:
-                candidates.append(cached)
-            for pt in STING_SWEEP_POINTS:
-                if pt not in candidates:
-                    candidates.append(pt)
-
+        self._sting_sweeping.add(baby.uid)
         q: asyncio.Queue[StingStatus] = asyncio.Queue()
         self._sting_waiters.setdefault(baby.uid, []).append(q)
         last_status: StingStatus | None = None
         try:
+            # If already monitoring, return the live status immediately.
+            cur = await self.get_sting_status(baby)
+            if cur is not None and cur.active:
+                return cur
+
+            if points is not None:
+                candidates = list(points)
+            else:
+                candidates = []
+                cached = self._sting_last_point.get(baby.uid)
+                if cached is not None:
+                    candidates.append(cached)
+                for pt in STING_SWEEP_POINTS:
+                    if pt not in candidates:
+                        candidates.append(pt)
+
             for pt in candidates:
                 while not q.empty():
                     try:
@@ -665,6 +669,7 @@ class Nanit:
                         break
             return last_status or StingStatus(code=STING_STATE_INIT_FAILED, reason="Breathing Wear not in view")
         finally:
+            self._sting_sweeping.discard(baby.uid)
             waiters = self._sting_waiters.get(baby.uid)
             if waiters and q in waiters:
                 waiters.remove(q)
