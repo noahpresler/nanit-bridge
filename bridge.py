@@ -27,6 +27,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import local_api
 import nanit
 import streamer
 
@@ -1181,6 +1182,10 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
 
     if monitor is not None:
         monitor.set_babies(babies)
+        for it in items:
+            if it.get("type") == "baby" and it.get("uid"):
+                room = it.get("room") or {}
+                monitor.record_room_reading(it["uid"], room.get("celsius"), room.get("humidity"))
         await monitor.sync_crib_presence(presence_by_baby)
         if monitor.breathing_enabled:
             await monitor.refresh_breathing_status()
@@ -1191,6 +1196,7 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
             prewarm_task = asyncio.create_task(monitor.prewarm_upstreams(newly_asleep))
             prewarm_task.add_done_callback(_consume_task_exception)
         await monitor.upload_snapshots(force=False, now=now)
+        monitor.emit_local_event({"type": "status", **monitor.local_status_snapshot(state=state, now=now)})
     elif sync_monitors and client is not None and babies:
         one_shot = streamer.MonitorStreamer(
             n, client, children, state=state, snapshot_only=True,
@@ -1391,6 +1397,22 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
         sync_task.add_done_callback(_consume_task_exception)
 
     reconcile_task = asyncio.create_task(monitor.reconcile_loop())
+    local_server: local_api.LocalMonitorServer | None = None
+    local_port = local_api.configured_local_port()
+    if local_port > 0:
+        local_server = local_api.LocalMonitorServer(
+            monitor,
+            state,
+            client=client,
+            trigger_sync=_trigger_sync,
+            port=local_port,
+            out=lambda s: print(f"{stamp()} {s}", file=sys.stderr),
+        )
+        try:
+            await local_server.start()
+        except Exception as exc:
+            print(f"{stamp()} Local monitor API disabled ({exc}).", file=sys.stderr)
+            local_server = None
     try:
         while True:
             if time.monotonic() >= next_sync_at:
@@ -1421,6 +1443,8 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
+        if local_server is not None:
+            await local_server.stop()
         await monitor.close_all()
 
 

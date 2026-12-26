@@ -377,7 +377,10 @@ class Nanit:
         self._camera_unsubs: dict[str, Callable[[], None]] = {}
         self._night_vision: dict[str, bool] = {}
         self._motion_alert_active: dict[str, bool] = {}
+        self._sound_alert_active: dict[str, bool] = {}
+        self._last_room: dict[str, tuple[float | None, float | None]] = {}
         self._on_motion: Callable[[str, datetime], None] | None = None
+        self._on_sound: Callable[[str, datetime], None] | None = None
         self._on_sting: Callable[[str, StingStatus], None] | None = None
         self._sting_status: dict[str, StingStatus] = {}
         self._sting_last_point: dict[str, tuple[int, int]] = {}
@@ -390,6 +393,31 @@ class Nanit:
     def set_motion_callback(self, callback: Callable[[str, datetime], None] | None) -> None:
         """Register a callback invoked on real-time camera motion_alert transitions (`(baby_uid, utc_time)`)."""
         self._on_motion = callback
+
+    def set_sound_callback(self, callback: Callable[[str, datetime], None] | None) -> None:
+        """Register a callback invoked on real-time camera sound_alert transitions (`(baby_uid, utc_time)`)."""
+        self._on_sound = callback
+
+    def motion_active(self, baby_uid: str) -> bool:
+        return bool(self._motion_alert_active.get(baby_uid, False))
+
+    def sound_active(self, baby_uid: str) -> bool:
+        return bool(self._sound_alert_active.get(baby_uid, False))
+
+    def last_room(self, baby_uid: str) -> tuple[float | None, float | None]:
+        return self._last_room.get(baby_uid, (None, None))
+
+    def camera_sleep_mode(self, baby: Baby) -> bool | None:
+        """Whether the camera is currently in sleep mode, or None if unknown."""
+        if self._rest_override is not None:
+            fn = getattr(self._rest_override, "camera_sleep_mode", None)
+            return fn(baby) if callable(fn) else None
+        cam = self._cameras.get(baby.camera_uid)
+        if cam is None:
+            return None
+        settings = getattr(getattr(cam, "state", None), "settings", None)
+        val = getattr(settings, "sleep_mode", None)
+        return val if isinstance(val, bool) else None
 
     def set_sting_callback(self, callback: Callable[[str, StingStatus], None] | None) -> None:
         """Register a callback invoked on real-time breathing monitor (STING) status pushes."""
@@ -693,12 +721,28 @@ class Nanit:
             night = getattr(sensors, "night", getattr(sensors, "is_night", None))
             if isinstance(night, bool):
                 self._night_vision[baby.uid] = night
+            temp = getattr(sensors, "temperature", None)
+            hum = getattr(sensors, "humidity", None)
+            if temp is not None or hum is not None:
+                prev_t, prev_h = self._last_room.get(baby.uid, (None, None))
+                self._last_room[baby.uid] = (
+                    float(temp) if temp is not None else prev_t,
+                    float(hum) if hum is not None else prev_h,
+                )
             motion = bool(getattr(sensors, "motion_alert", False))
             was_active = self._motion_alert_active.get(baby.uid, False)
             self._motion_alert_active[baby.uid] = motion
             if motion and not was_active and self._on_motion is not None:
                 try:
                     self._on_motion(baby.uid, datetime.now(timezone.utc))
+                except Exception:
+                    pass
+            sound = bool(getattr(sensors, "sound_alert", False))
+            was_sound = self._sound_alert_active.get(baby.uid, False)
+            self._sound_alert_active[baby.uid] = sound
+            if sound and not was_sound and self._on_sound is not None:
+                try:
+                    self._on_sound(baby.uid, datetime.now(timezone.utc))
                 except Exception:
                     pass
 
@@ -743,6 +787,8 @@ class Nanit:
         night = getattr(sensors, "night", getattr(sensors, "is_night", None))
         if isinstance(night, bool):
             self._night_vision[baby.uid] = night
+        if sensors.temperature is not None or sensors.humidity is not None:
+            self._last_room[baby.uid] = (sensors.temperature, sensors.humidity)
         return sensors.temperature, sensors.humidity
 
     def night_vision(self, baby: Baby) -> bool | None:
