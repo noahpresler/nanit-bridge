@@ -7,16 +7,22 @@ WebRTC peer connection to nanit-bridge's shared Nanit upstream stream.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
 
 DEFAULT_LOCAL_HOST = "127.0.0.1"
 DEFAULT_LOCAL_PORT = 18492
+
+
+def configured_local_host() -> str:
+    return os.environ.get("NANIT_LOCAL_HOST", DEFAULT_LOCAL_HOST).strip() or DEFAULT_LOCAL_HOST
 
 
 def configured_local_port() -> int:
@@ -27,6 +33,18 @@ def configured_local_port() -> int:
         return max(0, int(raw))
     except ValueError:
         return DEFAULT_LOCAL_PORT
+
+
+def configured_local_token() -> str | None:
+    raw = os.environ.get("NANIT_LOCAL_TOKEN", "").strip()
+    return raw or None
+
+
+def configured_app_zip_path() -> Path | None:
+    raw = os.environ.get("NANIT_APP_ZIP", "").strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser()
 
 
 class LocalMonitorServer:
@@ -41,6 +59,8 @@ class LocalMonitorServer:
         trigger_sync: Callable[[], None] | None = None,
         host: str = DEFAULT_LOCAL_HOST,
         port: int = DEFAULT_LOCAL_PORT,
+        token: str | None = None,
+        app_zip_path: Path | None = None,
         out: Callable[[str], None] | None = None,
     ):
         self.monitor = monitor
@@ -49,6 +69,8 @@ class LocalMonitorServer:
         self.trigger_sync = trigger_sync
         self.host = host
         self.port = port
+        self.token = token
+        self.app_zip_path = app_zip_path
         self.out = out or (lambda msg: None)
 
         self._runner: web.AppRunner | None = None
@@ -71,9 +93,25 @@ class LocalMonitorServer:
         return {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
             "Cache-Control": "no-store",
         }
+
+    def _is_authorized(self, request: web.Request) -> bool:
+        if not self.token:
+            return True
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            candidate = auth[7:].strip()
+            if hmac.compare_digest(candidate, self.token):
+                return True
+        query_tok = request.query.get("token", "")
+        if query_tok and hmac.compare_digest(query_tok, self.token):
+            return True
+        return False
+
+    def _unauthorized(self) -> web.Response:
+        return web.json_response({"error": "unauthorized"}, status=401, headers=self._cors_headers())
 
     def _status_payload(self) -> dict[str, Any]:
         return self.monitor.local_status_snapshot(
@@ -152,9 +190,13 @@ class LocalMonitorServer:
         return web.Response(status=204, headers=self._cors_headers())
 
     async def _handle_status(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         return web.json_response(self._status_payload(), headers=self._cors_headers())
 
-    async def _handle_events_ws(self, request: web.Request) -> web.WebSocketResponse:
+    async def _handle_events_ws(self, request: web.Request) -> web.StreamResponse:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
         self._websockets.add(ws)
@@ -170,6 +212,8 @@ class LocalMonitorServer:
         return ws
 
     async def _handle_snapshot(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         baby_uid = request.match_info.get("baby_uid", "")
         baby = self.monitor._babies.get(baby_uid)
         if baby is None:
@@ -182,6 +226,8 @@ class LocalMonitorServer:
         return web.Response(body=data, content_type="image/jpeg", headers=self._cors_headers())
 
     async def _handle_webrtc_offer(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         try:
             body = await request.json()
         except Exception:
@@ -205,15 +251,33 @@ class LocalMonitorServer:
         return web.json_response(result, headers=self._cors_headers())
 
     async def _handle_webrtc_close(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         sid = request.match_info.get("session_id", "")
         if sid:
             await self.monitor.close_local_session(sid)
         return web.json_response({"ok": True}, headers=self._cors_headers())
 
     async def _handle_refresh(self, request: web.Request) -> web.Response:
+        if not self._is_authorized(request):
+            return self._unauthorized()
         if callable(self.trigger_sync):
             self.trigger_sync()
         return web.json_response({"ok": True}, headers=self._cors_headers())
+
+    async def _handle_download(self, request: web.Request) -> web.StreamResponse:
+        if not self._is_authorized(request):
+            return self._unauthorized()
+        path = self.app_zip_path
+        if path is None or not path.is_file():
+            return web.json_response({"error": "not_found"}, status=404, headers=self._cors_headers())
+        return web.FileResponse(
+            path,
+            headers={
+                **self._cors_headers(),
+                "Content-Disposition": f'attachment; filename="{path.name}"',
+            },
+        )
 
     def build_app(self) -> web.Application:
         app = web.Application()
@@ -224,6 +288,7 @@ class LocalMonitorServer:
         app.router.add_post("/local/webrtc/offer", self._handle_webrtc_offer)
         app.router.add_delete("/local/webrtc/{session_id}", self._handle_webrtc_close)
         app.router.add_post("/local/refresh", self._handle_refresh)
+        app.router.add_get("/local/download", self._handle_download)
         return app
 
     async def start(self) -> None:

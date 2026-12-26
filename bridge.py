@@ -1405,7 +1405,10 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
             state,
             client=client,
             trigger_sync=_trigger_sync,
+            host=local_api.configured_local_host(),
             port=local_port,
+            token=local_api.configured_local_token(),
+            app_zip_path=local_api.configured_app_zip_path(),
             out=lambda s: print(f"{stamp()} {s}", file=sys.stderr),
         )
         try:
