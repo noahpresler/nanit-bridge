@@ -269,6 +269,15 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
             ["192.168.86.39", "100.109.0.45"],
         )
 
+    async def test_default_pc_factory_empty_list_disables_default_stun(self):
+        if not streamer.HAS_WEBRTC:
+            self.skipTest("aiortc not installed")
+        pc = streamer._default_pc_factory([])
+        try:
+            self.assertEqual(pc._RTCPeerConnection__configuration.iceServers, [])
+        finally:
+            await pc.close()
+
 
 if __name__ == "__main__":
     unittest.main()
