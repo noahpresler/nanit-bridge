@@ -471,9 +471,11 @@ def _filter_host_candidates_only(sdp: str) -> str:
     return sep.join(out)
 
 
-def _default_pc_factory(ice_servers: list[dict]) -> Any:
+def _default_pc_factory(ice_servers: list[dict] | None) -> Any:
+    if ice_servers is None:
+        return RTCPeerConnection(configuration=RTCConfiguration())
     servers = []
-    for entry in ice_servers or []:
+    for entry in ice_servers:
         urls = entry.get("urls")
         if not urls:
             continue
@@ -483,8 +485,9 @@ def _default_pc_factory(ice_servers: list[dict]) -> Any:
         if entry.get("credential"):
             kw["credential"] = entry["credential"]
         servers.append(RTCIceServer(**kw))
-    config = RTCConfiguration(iceServers=servers) if servers else RTCConfiguration()
-    return RTCPeerConnection(configuration=config)
+    # Pass explicit [] when ice_servers is empty so aiortc disables default STUN
+    # and keeps host-only LAN + Tailscale CGNAT candidates without STUN stalls.
+    return RTCPeerConnection(configuration=RTCConfiguration(iceServers=servers))
 
 
 def _default_player_factory(url: str, *, format: str, options: dict[str, str]) -> Any:  # noqa: A002
@@ -2105,17 +2108,22 @@ class MonitorStreamer:
                     ice_done.set()
 
             keyframe_triggered = False
+            connected_logged = False
 
             def _on_state_change() -> None:
-                nonlocal keyframe_triggered
+                nonlocal keyframe_triggered, connected_logged
                 conn = getattr(pc, "connectionState", None)
                 ice = getattr(pc, "iceConnectionState", None)
                 if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
                     asyncio.ensure_future(self.close_local_session(sid))
                     return
-                if (conn == "connected" or ice in ("connected", "completed")) and not keyframe_triggered:
-                    keyframe_triggered = True
-                    _request_pc_keyframes(pc)
+                if (conn == "connected" or ice in ("connected", "completed")):
+                    if not connected_logged:
+                        connected_logged = True
+                        self.out(f"Local monitor WebRTC connected in {time.monotonic() - started_at:.2f}s")
+                    if not keyframe_triggered:
+                        keyframe_triggered = True
+                        _request_pc_keyframes(pc)
 
             if hasattr(pc, "on"):
                 pc.on("icegatheringstatechange", _on_ice_gathering)
