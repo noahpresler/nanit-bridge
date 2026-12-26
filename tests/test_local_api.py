@@ -248,6 +248,27 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["babies"][0]["sleep_source"], "miara")
         self.assertEqual(snap["babies"][0]["sleep_started_at"], "2026-12-26T16:59:00Z")
 
+    async def test_token_auth_and_cgnat_ice_filter(self):
+        self.server.token = "secret-token-123"
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{self.base}/local/status") as r:
+                self.assertEqual(r.status, 401)
+            async with http.get(
+                f"{self.base}/local/status",
+                headers={"Authorization": "Bearer secret-token-123"},
+            ) as r:
+                self.assertEqual(r.status, 200)
+            async with http.get(f"{self.base}/local/status?token=secret-token-123") as r:
+                self.assertEqual(r.status, 200)
+
+        # STUN sessions still drop Tailscale CGNAT; host-only sessions keep it for remote Tailscale peers.
+        addrs = ["192.168.86.39", "100.109.0.45", "127.0.0.1"]
+        self.assertEqual(streamer._filter_ice_addresses(addrs, include_cgnat=False), ["192.168.86.39"])
+        self.assertEqual(
+            streamer._filter_ice_addresses(addrs, include_cgnat=True),
+            ["192.168.86.39", "100.109.0.45"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

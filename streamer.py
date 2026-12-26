@@ -144,12 +144,14 @@ _IPV6_ULA_NET = ipaddress.ip_network("fc00::/7")
 _IPV6_LINK_LOCAL_NET = ipaddress.ip_network("fe80::/10")
 
 
-def _filter_ice_addresses(addresses: list[str]) -> list[str]:
+def _filter_ice_addresses(addresses: list[str], *, include_cgnat: bool = False) -> list[str]:
     """Drop VPN/CGNAT (Tailscale 100.64/10) and ULA/link-local addresses when a normal LAN/WAN IPv4 exists.
 
     aioice runs STUN on every IPv4 host interface and waits up to `timeout` (default 5.0 s)
     for all of them to finish. A Tailscale CGNAT interface silently drops internet STUN packets,
     adding a fixed 5.0 s stall to every single WebRTC answer.
+    When `include_cgnat=True` (host-only sessions with no STUN server), Tailscale CGNAT
+    addresses are kept so remote Tailscale peers can connect directly over UDP.
     """
     if not addresses:
         return addresses
@@ -161,7 +163,9 @@ def _filter_ice_addresses(addresses: list[str]) -> list[str]:
         except ValueError:
             continue
         if addr.version == 4:
-            if addr.is_loopback or addr in _CGNAT_NET or addr in _IPV4_LINK_LOCAL_NET:
+            if addr.is_loopback or addr in _IPV4_LINK_LOCAL_NET:
+                continue
+            if addr in _CGNAT_NET and not include_cgnat:
                 continue
             has_usable_ipv4 = True
             preferred.append(raw)
@@ -184,7 +188,8 @@ def _configure_fast_ice() -> None:
     async def _fast_get_component_candidates(
         self: Any, component: int, addresses: list[str], timeout: float = 5
     ):
-        filtered = _filter_ice_addresses(list(addresses))
+        has_stun = bool(getattr(self, "stun_server", None))
+        filtered = _filter_ice_addresses(list(addresses), include_cgnat=not has_stun)
         capped_timeout = min(float(timeout), AIOICE_CANDIDATE_TIMEOUT)
         return await orig_get_candidates(self, component, filtered, timeout=capped_timeout)
 
