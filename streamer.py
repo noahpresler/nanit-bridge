@@ -628,14 +628,22 @@ class MonitorStreamer:
 
         self._upstreams: dict[str, _Upstream] = {}
         self._session_to_baby: dict[str, str] = {}
+        self._local_session_ids: set[str] = set()
         self._in_flight_sessions: dict[str, str] = {}
         self._handled_sessions: set[str] = set()
         self._baby_locks: dict[str, asyncio.Lock] = {}
         self._streaming_event = asyncio.Event()
+        self._local_listeners: list[Callable[[dict[str, Any]], None]] = []
+        self._last_motion_at: dict[str, datetime] = {}
+        self._last_sound_at: dict[str, datetime] = {}
+        self._last_room_values: dict[str, tuple[float | None, float | None]] = {}
 
         set_motion_cb = getattr(self.nanit, "set_motion_callback", None)
         if callable(set_motion_cb):
             set_motion_cb(self._on_camera_motion)
+        set_sound_cb = getattr(self.nanit, "set_sound_callback", None)
+        if callable(set_sound_cb):
+            set_sound_cb(self._on_camera_sound)
         set_sting_cb = getattr(self.nanit, "set_sting_callback", None)
         if callable(set_sting_cb):
             set_sting_cb(self._on_camera_sting)
@@ -954,10 +962,43 @@ class MonitorStreamer:
         for baby_uid, (crib_state, activity_at, removed_at) in presence_by_baby.items():
             self._apply_crib_presence_local(baby_uid, crib_state, activity_at, removed_at)
 
+    def add_local_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        if listener not in self._local_listeners:
+            self._local_listeners.append(listener)
+
+    def remove_local_listener(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        if listener in self._local_listeners:
+            self._local_listeners.remove(listener)
+
+    def emit_local_event(self, payload: dict[str, Any]) -> None:
+        for listener in list(self._local_listeners):
+            try:
+                listener(payload)
+            except Exception:
+                pass
+
+    def record_room_reading(self, baby_uid: str, celsius: float | None, humidity: float | None) -> None:
+        if celsius is None and humidity is None:
+            return
+        prev_c, prev_h = self._last_room_values.get(baby_uid, (None, None))
+        self._last_room_values[baby_uid] = (
+            round(float(celsius), 1) if celsius is not None else prev_c,
+            round(float(humidity)) if humidity is not None else prev_h,
+        )
+
+    def _on_camera_sound(self, baby_uid: str, at: datetime) -> None:
+        """Handle real-time camera sound_alert from the open WebSocket and notify local viewers."""
+        if not baby_uid:
+            return
+        self._last_sound_at[baby_uid] = at
+        self.emit_local_event({"type": "sound", "baby_uid": baby_uid, "at": _iso(at)})
+
     def _on_camera_motion(self, baby_uid: str, at: datetime) -> None:
         """Handle real-time camera motion_alert from the open WebSocket and push debounced updates."""
         if not baby_uid:
             return
+        self._last_motion_at[baby_uid] = at
+        self.emit_local_event({"type": "motion", "baby_uid": baby_uid, "at": _iso(at)})
         removed_at = self._crib_removed_at.get(baby_uid)
         if removed_at is not None and at <= removed_at + self.removal_motion_grace:
             return
@@ -1248,6 +1289,7 @@ class MonitorStreamer:
         """Read current temperature/humidity from Nanit and push to `/observations:batch`."""
         now = now or datetime.now(timezone.utc)
         celsius, humidity = await self.nanit.room(baby)
+        self.record_room_reading(baby.uid, celsius, humidity)
         readings: list[dict[str, Any]] = []
         minute = _iso_minute(now)
         if celsius is not None:
@@ -1949,8 +1991,13 @@ class MonitorStreamer:
             if s.get("id") and s.get("state") in ACTIVE_SERVER_STATES
         }
 
-        # Close any local session that the server no longer considers active.
-        stale = [sid for sid in list(self._session_to_baby.keys()) if sid not in active_server_ids]
+        # Close any server-managed session that the server no longer considers active.
+        # Local loopback sessions (e.g. NanitMac) are managed independently.
+        stale = [
+            sid
+            for sid in list(self._session_to_baby.keys())
+            if sid not in active_server_ids and sid not in self._local_session_ids
+        ]
         for sid in stale:
             await self.close_session(sid)
 
@@ -2005,8 +2052,196 @@ class MonitorStreamer:
         except asyncio.CancelledError:
             return
 
+    async def open_local_session(self, baby_uid: str, offer_sdp: str) -> dict[str, Any]:
+        """Attach a loopback-only WebRTC viewer directly to the shared Nanit upstream."""
+        baby = self._babies.get(baby_uid)
+        if baby is None:
+            raise ValueError(f"Unknown baby_uid: {baby_uid}")
+        if not self.video_capable:
+            raise RuntimeError("Video streaming is unavailable on this bridge")
+        child_id = self.children.get(baby.uid) or self.children.get("*") or baby.uid
+        sid = f"local-{uuid.uuid4().hex[:12]}"
+        started_at = time.monotonic()
+
+        async with self._lock_for(baby.uid):
+            upstream = self._upstreams.get(baby.uid)
+            if upstream is not None:
+                upstream.idle_since = None
+                if upstream.stop_task is not None and not upstream.stop_task.done():
+                    upstream.stop_task.cancel()
+                    try:
+                        await upstream.stop_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                upstream.stop_task = None
+                video_track = getattr(upstream.player, "video", None)
+                if (
+                    (video_track is not None and getattr(video_track, "readyState", "live") == "ended")
+                    or self._is_upstream_stale(upstream)
+                ):
+                    await self._teardown_upstream(baby.uid, upstream)
+                    upstream = None
+
+            was_warm = upstream is not None
+            if upstream is None:
+                upstream, err_state, err_code = await self._open_upstream(baby, child_id)
+                if upstream is None:
+                    raise RuntimeError(f"Unable to open upstream ({err_code or err_state or 'failed'})")
+
+            pc = self._pc_factory([])
+            upstream.sessions[sid] = pc
+            self._session_to_baby[sid] = baby.uid
+            self._local_session_ids.add(sid)
+
+            ice_done = asyncio.Event()
+
+            def _on_ice_gathering() -> None:
+                if getattr(pc, "iceGatheringState", None) == "complete":
+                    ice_done.set()
+
+            keyframe_triggered = False
+
+            def _on_state_change() -> None:
+                nonlocal keyframe_triggered
+                conn = getattr(pc, "connectionState", None)
+                ice = getattr(pc, "iceConnectionState", None)
+                if conn in TERMINAL_PC_STATES or ice in TERMINAL_PC_STATES:
+                    asyncio.ensure_future(self.close_local_session(sid))
+                    return
+                if (conn == "connected" or ice in ("connected", "completed")) and not keyframe_triggered:
+                    keyframe_triggered = True
+                    _request_pc_keyframes(pc)
+
+            if hasattr(pc, "on"):
+                pc.on("icegatheringstatechange", _on_ice_gathering)
+                pc.on("connectionstatechange", _on_state_change)
+                pc.on("iceconnectionstatechange", _on_state_change)
+
+            try:
+                video_track = getattr(upstream.player, "video", None)
+                audio_track = getattr(upstream.player, "audio", None)
+                if video_track is not None:
+                    pc.addTrack(_subscribe_unbuffered(upstream.relay, video_track))
+                    _prefer_h264_codecs(pc)
+                if audio_track is not None:
+                    pc.addTrack(_subscribe_unbuffered(upstream.relay, audio_track))
+
+                offer = self._sdp_factory(_filter_host_candidates_only(offer_sdp), "offer")
+                await pc.setRemoteDescription(offer)
+                answer = await pc.createAnswer()
+                await pc.setLocalDescription(answer)
+                await self._wait_for_ice_gathering(pc, ice_done)
+
+                local_desc = getattr(pc, "localDescription", None) or answer
+                answer_sdp = getattr(local_desc, "sdp", None)
+                if not answer_sdp:
+                    raise RuntimeError("Missing local SDP answer")
+                answer_sdp = _filter_host_candidates_only(answer_sdp)
+                elapsed = time.monotonic() - started_at
+                self.out(
+                    f"Local monitor session answered in {elapsed:.2f}s "
+                    f"({'warm' if was_warm else 'cold'}, {'local' if upstream.is_local else 'cloud'})"
+                )
+                return {
+                    "session_id": sid,
+                    "answer_sdp": answer_sdp,
+                    "warm": was_warm,
+                    "transport": "local" if upstream.is_local else "cloud",
+                }
+            except Exception:
+                self._local_session_ids.discard(sid)
+                self._session_to_baby.pop(sid, None)
+                upstream.sessions.pop(sid, None)
+                try:
+                    await pc.close()
+                except Exception:
+                    pass
+                raise
+
+    async def close_local_session(self, session_id: str) -> None:
+        """Close a loopback viewer session without disturbing remote Miara sessions."""
+        self._local_session_ids.discard(session_id)
+        await self.close_session(session_id)
+
+    def local_status_snapshot(
+        self,
+        *,
+        state: dict | None = None,
+        miara_open_sleeps: dict[str, str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Build a JSON-serializable live status payload for local desktop viewers."""
+        st = state if state is not None else self.state
+        miara_open = miara_open_sleeps or {}
+        now = now or datetime.now(timezone.utc)
+        open_map = st.get("open") or {}
+        settling_map = st.get("settling") or {}
+
+        babies_out: list[dict[str, Any]] = []
+        pairs = self._mapped_pairs()
+        if not pairs and self._babies:
+            pairs = [(b, self.children.get(b.uid) or self.children.get("*") or "") for b in self._babies.values()]
+
+        for baby, child_id in pairs:
+            open_entry = open_map.get(baby.uid)
+            miara_started = miara_open.get(child_id) if child_id else None
+            nanit_started = open_entry.get("start") if isinstance(open_entry, dict) else None
+            sleep_started = miara_started or nanit_started
+            asleep = bool(sleep_started) or (baby.uid in self._sleeping_babies)
+            settling = bool(settling_map.get(baby.uid)) and not asleep
+            crib_state = self._crib_state.get(baby.uid)
+            nap_active = asleep or settling or (crib_state == "in_crib")
+
+            nanit_room_fn = getattr(self.nanit, "last_room", None)
+            n_temp, n_hum = nanit_room_fn(baby.uid) if callable(nanit_room_fn) else (None, None)
+            s_temp, s_hum = self._last_room_values.get(baby.uid, (None, None))
+            temp_c = s_temp if s_temp is not None else n_temp
+            humidity = s_hum if s_hum is not None else n_hum
+
+            motion_fn = getattr(self.nanit, "motion_active", None)
+            sound_fn = getattr(self.nanit, "sound_active", None)
+            sleep_mode_fn = getattr(self.nanit, "camera_sleep_mode", None)
+
+            crib_act = self._crib_activity_at.get(baby.uid)
+            last_motion = self._last_motion_at.get(baby.uid)
+            last_sound = self._last_sound_at.get(baby.uid)
+            upstream = self._upstreams.get(baby.uid)
+
+            babies_out.append({
+                "baby_uid": baby.uid,
+                "child_id": child_id or None,
+                "name": baby.name or "Baby",
+                "asleep": asleep,
+                "settling": settling,
+                "nap_active": nap_active,
+                "sleep_started_at": sleep_started,
+                "sleep_source": "miara" if miara_started else ("nanit" if nanit_started else None),
+                "crib_state": crib_state,
+                "crib_activity_at": _iso(crib_act) if crib_act is not None else None,
+                "motion_active": bool(motion_fn(baby.uid)) if callable(motion_fn) else False,
+                "last_motion_at": _iso(last_motion) if last_motion is not None else None,
+                "sound_active": bool(sound_fn(baby.uid)) if callable(sound_fn) else False,
+                "last_sound_at": _iso(last_sound) if last_sound is not None else None,
+                "room_temp_c": round(float(temp_c), 1) if temp_c is not None else None,
+                "humidity": round(float(humidity)) if humidity is not None else None,
+                "night_vision": self.nanit.night_vision(baby),
+                "camera_sleep_mode": sleep_mode_fn(baby) if callable(sleep_mode_fn) else None,
+                "breathing_state": self._breathing_state.get(baby.uid, "off") if self.breathing_enabled else "off",
+                "breathing_bpm": self._breathing_bpm.get(baby.uid) if self.breathing_enabled else None,
+                "video_capable": self.video_capable,
+                "stream_warm": upstream is not None,
+            })
+
+        return {
+            "ok": True,
+            "server_time": _iso(now),
+            "last_sync": st.get("last_sync"),
+            "babies": babies_out,
+        }
+
     async def close_all(self) -> None:
         """Cleanly close all viewer peer connections and stop all active Nanit streams immediately."""
+        self._local_session_ids.clear()
         for baby_uid in list(self._upstreams.keys()):
             async with self._lock_for(baby_uid):
                 upstream = self._upstreams.get(baby_uid)
