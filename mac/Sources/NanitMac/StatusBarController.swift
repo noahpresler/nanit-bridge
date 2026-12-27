@@ -148,6 +148,9 @@ struct MenuBarPopoverView: View {
     let onOpenSetup: () -> Void
     @ObservedObject var miaraConnect: MiaraConnectState
     let onConnectMiara: () -> Void
+    /// nil hides the row: the bridge can't update itself yet.
+    var keepBridgeUpdated: Binding<Bool>? = nil
+    var bridgeUpdateNote: String? = nil
     let closePopover: () -> Void
 
     @State private var editingBridge = false
@@ -272,6 +275,17 @@ struct MenuBarPopoverView: View {
                         set: { model.setOnlyOnHomeWiFi($0) }
                     )
                 )
+                if let keepBridgeUpdated {
+                    PopoverToggleRow(title: "Keep bridge updated", isOn: keepBridgeUpdated)
+                    if let bridgeUpdateNote {
+                        Text(bridgeUpdateNote)
+                            .font(MiaraFonts.sans(11.5))
+                            .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                    }
+                }
                 if model.preferences.onlyOnHomeWiFi && model.state.awayFromHome && model.canSaveCurrentNetwork {
                     HStack {
                         Spacer()

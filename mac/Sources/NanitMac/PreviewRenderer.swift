@@ -55,6 +55,17 @@ enum PreviewRenderer {
             requiresToken: false
         )
 
+        let awake = DiscoveredBridge(
+            endpoint: lan.endpoint, hostName: "Mac mini", isLocalMac: false,
+            status: BridgeStatusResponse(ok: true, hostName: "Mac mini", babies: [
+                BabyMonitorStatus(babyUID: "demo", name: "Maya", asleep: false, napActive: false, roomTempC: 21.4, humidity: 46),
+            ]),
+            requiresToken: false
+        )
+
+        let thisMac = DiscoveredBridge(endpoint: BridgeEndpointConfig(), hostName: "This Mac", isLocalMac: true, status: awake.status, requiresToken: false)
+        let longName = DiscoveredBridge(endpoint: lan.endpoint, hostName: "Alexandria’s Nursery Mac Studio.local", isLocalMac: false, status: lan.status, requiresToken: false)
+
         let steps: [(String, SetupStep, (SetupIslandModel) -> Void)] = [
             ("1-finding", .finding, { _ in }),
             ("2-connect-empty", .connect(error: nil, needsToken: false), { _ in }),
@@ -96,6 +107,16 @@ enum PreviewRenderer {
             ("29-mac-download-failed", .macDownloadFailed, { $0.flow.install = .failed("Check this Mac’s internet connection. Nothing was saved, and you won’t need a new Nanit code if you try again in the next few minutes.", network: true) }),
             ("30-other-computer", .otherComputer, { _ in }),
             ("31-coding-agent", .codingAgent, { _ in }),
+            ("40-update-offer", .bridgeUpdate(.offer, awake), { _ in }),
+            ("40b-update-offer-this-mac", .bridgeUpdate(.offer, thisMac), { _ in }),
+            ("40c-update-offer-long-name", .bridgeUpdate(.offer, longName), { _ in }),
+            ("42b-update-downloading", .bridgeUpdate(.updating(.downloading(0.6)), awake), { _ in }),
+            ("41-update-offer-asleep", .bridgeUpdate(.offer, lan), { _ in }),
+            ("42-update-running", .bridgeUpdate(.updating(.restarting), awake), { _ in }),
+            ("43-update-waiting", .bridgeUpdate(.waiting, lan), { _ in }),
+            ("44-update-done", .bridgeUpdate(.done, awake), { _ in }),
+            ("45-update-failed", .bridgeUpdate(.failed("The new version didn’t start, so the bridge went back to the old one. The camera is on."), awake), { _ in }),
+            ("46-update-other", .bridgeUpdate(.otherComputer, awake), { _ in }),
         ]
         for notch in [true, false] {
             for (name, step, configure) in steps {
@@ -114,7 +135,7 @@ enum PreviewRenderer {
 
         // Menu bar popover states.
         let updater = UpdaterController()
-        func popover(_ name: String, connectMiara: Bool = false, _ build: (inout MonitorStateMachine) -> Void, prefs: MonitorPreferences = .defaults) {
+        func popover(_ name: String, connectMiara: Bool = false, bridgeUpdates: Bool = false, note: String? = nil, _ build: (inout MonitorStateMachine) -> Void, prefs: MonitorPreferences = .defaults) {
             let model = MonitorAppModel(endpoint: BridgeEndpointConfig(baseURLString: "http://127.0.0.1:1"))
             model.updatePreferences(prefs)
             var sm = MonitorStateMachine()
@@ -123,10 +144,12 @@ enum PreviewRenderer {
             model.debugSetState(sm)
             let miaraState = MiaraConnectState()
             miaraState.canConnect = connectMiara
-            let view = MenuBarPopoverView(model: model, updater: updater, onOpenSetup: {}, miaraConnect: miaraState, onConnectMiara: {}, closePopover: {})
+            let view = MenuBarPopoverView(model: model, updater: updater, onOpenSetup: {}, miaraConnect: miaraState, onConnectMiara: {}, keepBridgeUpdated: bridgeUpdates ? .constant(true) : nil, bridgeUpdateNote: note, closePopover: {})
             write(view, to: out.appendingPathComponent("popover-\(name).png"))
         }
         popover("asleep", { _ in })
+        popover("bridge-updates", bridgeUpdates: true, { _ in })
+        popover("bridge-update-waiting", bridgeUpdates: true, note: "Updates when Maya is awake", { _ in })
         popover("connect-miara", connectMiara: true, { _ in })
         popover("snoozed", { sm in
             let cal = Calendar.current
@@ -147,7 +170,12 @@ enum PreviewRenderer {
         window.appearance = NSAppearance(named: .darkAqua)
         hosting.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { return }
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return }
+        rep.size = size
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
         let scaled = rep
         if let data = scaled.representation(using: .png, properties: [:]) {

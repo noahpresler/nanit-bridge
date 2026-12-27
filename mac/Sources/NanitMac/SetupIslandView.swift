@@ -25,6 +25,8 @@ enum SetupStep: Equatable {
     case macDownloadFailed
     case otherComputer
     case codingAgent
+    /// The bridge that answered is older than this app.
+    case bridgeUpdate(BridgeUpdatePhase, DiscoveredBridge)
 }
 
 /// Everything the setup island decides, handed back when the parent finishes.
@@ -260,6 +262,12 @@ final class SetupIslandModel: ObservableObject {
         }
     }
 
+    // MARK: Bridge update (wired to the bridge once the design is approved)
+
+    func updateBridge(_ bridge: DiscoveredBridge) {}
+    func skipBridgeUpdate(_ bridge: DiscoveredBridge) {}
+    func continueAfterUpdate(_ bridge: DiscoveredBridge) {}
+
     // MARK: Move
 
     func moveToApplications() {
@@ -380,6 +388,15 @@ struct SetupIslandView: View {
         case .macDownloadFailed: return "mac-failed"
         case .otherComputer: return "other"
         case .codingAgent: return "agent"
+        case .bridgeUpdate(let phase, _):
+            switch phase {
+            case .offer: return "update-offer"
+            case .updating: return "update-running"
+            case .waiting: return "update-waiting"
+            case .done: return "update-done"
+            case .failed: return "update-failed"
+            case .otherComputer: return "update-other"
+            }
         }
     }
 
@@ -460,6 +477,8 @@ struct SetupIslandView: View {
             otherComputerView
         case .codingAgent:
             codingAgentView
+        case .bridgeUpdate(let phase, let bridge):
+            bridgeUpdateView(phase, bridge: bridge)
         }
     }
 
