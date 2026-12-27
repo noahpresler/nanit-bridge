@@ -71,10 +71,36 @@ enum PreviewRenderer {
             ("13-move", .moveToApplications(error: nil), { _ in }),
             ("14-move-error", .moveToApplications(error: "Move cancelled. Nothing was changed."), { _ in }),
             ("15-found-token", .connect(error: nil, needsToken: true), { $0.tokenHost = "Noah’s Mac Mini"; $0.address = "http://100.90.12.4:18492" }),
+            ("16-choose-laptop", .chooseSetup, { _ in HostHardware.isLaptopOverride = true }),
+            ("17-choose-desktop", .chooseSetup, { _ in HostHardware.isLaptopOverride = false }),
+            ("18-mac-sign-in-downloading", .macSignIn(error: nil), {
+                $0.flow.install = .downloading(done: 38_000_000, total: 61_000_000)
+                $0.flow.email = "parent@example.com"; $0.flow.password = "correct horse"
+            }),
+            ("19-mac-sign-in-installing", .macSignIn(error: "Nanit didn’t accept that email and password."), {
+                $0.flow.install = .installing("Installing the bridge"); $0.flow.email = "parent@example.com"
+            }),
+            ("20-mac-sign-in-waiting", .macSignIn(error: nil), {
+                $0.flow.install = .downloading(done: 12_000_000, total: 61_000_000)
+                $0.flow.email = "parent@example.com"; $0.flow.password = "correct horse"; $0.flow.busy = true
+            }),
+            ("21-mac-code", .macCode(error: nil), { $0.flow.code = "481" }),
+            ("22-mac-code-sent-to", .macCode(error: "That code didn’t work. Check it and try again."), { $0.flow.sentTo = "•••• 4471"; $0.flow.code = "481250" }),
+            ("23-mac-miara-offer", .macMiaraOffer(error: nil), { $0.flow.babyName = "Maya" }),
+            ("24-mac-miara-whats", .macMiaraOffer(error: nil), { $0.flow.babyName = "Maya"; $0.flow.showWhatsMiara = true }),
+            ("25-mac-miara-approve", .macMiaraApprove, { $0.flow.babyName = "Maya"; $0.flow.miaraCode = "K7P 4QX"; $0.flow.miaraExpiresAt = Date().addingTimeInterval(9 * 60 + 41) }),
+            ("25b-mac-choose-child", .macChooseChild, { $0.flow.children = [.init(id: "c1", name: "Maya"), .init(id: "c2", name: "Theo")] }),
+            ("26-mac-starting", .macStarting, { _ in }),
+            ("27-mac-running-miara", .macRunning, { $0.flow.babyName = "Maya"; $0.flow.miaraLinked = true }),
+            ("28-mac-running-no-miara", .macRunning, { $0.flow.babyName = "Maya"; $0.flow.miaraLinked = false }),
+            ("29-mac-download-failed", .macDownloadFailed, { $0.flow.install = .failed("Check this Mac’s internet connection. Nothing was saved, and you won’t need a new Nanit code if you try again in the next few minutes.", network: true) }),
+            ("30-other-computer", .otherComputer, { _ in }),
+            ("31-coding-agent", .codingAgent, { _ in }),
         ]
         for notch in [true, false] {
             for (name, step, configure) in steps {
                 let m = SetupIslandModel(discovery: BridgeDiscovery(), preferences: .defaults, showsTour: true)
+                m.flow.autoStartsInstall = false
                 m.step = step
                 configure(m)
                 let view = SetupIslandView(model: m, notchHeight: 32, hasHardwareNotch: notch)

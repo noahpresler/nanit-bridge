@@ -12,6 +12,18 @@ enum SetupStep: Equatable {
     case preferences(DiscoveredBridge)
     case tour(page: Int, bridge: DiscoveredBridge)
     case moveToApplications(error: String?)
+    // No bridge answered: the three ways to set one up.
+    case chooseSetup
+    case macSignIn(error: String?)
+    case macCode(error: String?)
+    case macMiaraOffer(error: String?)
+    case macMiaraApprove
+    case macChooseChild
+    case macStarting
+    case macRunning
+    case macDownloadFailed
+    case otherComputer
+    case codingAgent
 }
 
 /// Everything the setup island decides, handed back when the parent finishes.
@@ -25,7 +37,12 @@ struct SetupResult {
 
 @MainActor
 final class SetupIslandModel: ObservableObject {
-    @Published var step: SetupStep = .finding
+    @Published var step: SetupStep = .finding {
+        didSet { stepChanged(from: oldValue) }
+    }
+    /// "On this Mac": download, Nanit sign-in, optional Miara, start.
+    let flow = BridgeSetupFlow()
+    private var rescanTask: Task<Void, Never>?
     @Published var cryBehavior: CryBehavior
     @Published var onlyOnHomeWiFi: Bool
     @Published var onHomeWiFiNow: Bool = false
@@ -52,6 +69,16 @@ final class SetupIslandModel: ObservableObject {
         self.onlyOnHomeWiFi = preferences.onlyOnHomeWiFi
         self.startAtLogin = showsTour ? true : LoginItemController.isEnabled
         self.showsTour = showsTour
+
+        flow.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        flow.go = { [weak self] step in self?.step = step }
+        flow.isOnThisMacStep = { [weak self] in self?.step.isOnThisMac ?? false }
+        flow.probe = { [weak self] config in
+            guard let self, case .success(let bridge) = await self.discovery.probeEndpoint(config, hostHint: "This Mac") else { return nil }
+            return bridge
+        }
 
         // The view observes this model, not the discovery object, so discovery's progress
         // is forwarded here; otherwise the island never leaves "Looking for your bridge".
@@ -90,7 +117,7 @@ final class SetupIslandModel: ObservableObject {
         guard case .finding = step else { return }
         let found = discovery.bridges
         if found.isEmpty {
-            step = discovery.localNetworkBlocked ? .localNetworkBlocked : .connect(error: nil, needsToken: false)
+            step = discovery.localNetworkBlocked ? .localNetworkBlocked : .chooseSetup
         } else if found.count == 1 {
             let one = found[0]
             choose(one)
@@ -101,7 +128,11 @@ final class SetupIslandModel: ObservableObject {
     }
 
     func bridgeAppeared(_ bridge: DiscoveredBridge) {
-        guard case .finding = step, !bridge.requiresToken else { return }
+        guard !bridge.requiresToken else { return }
+        switch step {
+        case .finding, .otherComputer, .codingAgent: break
+        default: return
+        }
         discovery.stopScan()
         choose(bridge)
     }
@@ -118,6 +149,48 @@ final class SetupIslandModel: ObservableObject {
         onHomeWiFiNow = Self.isHomeLAN(bridge)
         step = .preferences(bridge)
         loadSnapshot(for: bridge)
+    }
+
+    // MARK: Setting one up
+
+    private func stepChanged(from old: SetupStep) {
+        if step.isWatching, !old.isWatching {
+            rescanTask?.cancel()
+            rescanTask = Task { [weak self] in
+                // The new bridge may take a few minutes; look again every 10 seconds.
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(10))
+                    guard let self, !Task.isCancelled, self.step.isWatching else { return }
+                    self.discovery.startScan()
+                }
+            }
+            discovery.startScan()
+        } else if !step.isWatching, old.isWatching {
+            rescanTask?.cancel()
+            rescanTask = nil
+            discovery.stopScan()
+        }
+        if step.isOnThisMac, !old.isOnThisMac, flow.autoStartsInstall { flow.startInstall() }
+    }
+
+    func chooseThisMac() { step = .macSignIn(error: nil) }
+    func chooseAnotherComputer() { step = .otherComputer }
+    func chooseCodingAgent() { step = .codingAgent }
+    func backToChoices() {
+        flow.abandonSignIn()
+        step = .chooseSetup
+    }
+    func useAnotherComputerInstead() { step = .otherComputer }
+
+    func continueFromRunning() {
+        guard let bridge = flow.runningBridge else { return }
+        choose(bridge)
+    }
+
+    func closeSetup() {
+        rescanTask?.cancel()
+        flow.cancel()
+        onClose()
     }
 
     func enterAddressInstead() {
@@ -280,7 +353,7 @@ struct SetupIslandView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .animation(.spring(response: 0.38, dampingFraction: 0.9), value: stepIdentity)
         .environment(\.colorScheme, .dark)
-        .onExitCommand { model.onClose() }
+        .onExitCommand { model.closeSetup() }
     }
 
     private var stepIdentity: String {
@@ -293,6 +366,17 @@ struct SetupIslandView: View {
         case .preferences: return "prefs"
         case .tour(let page, _): return "tour-\(page)"
         case .moveToApplications: return "move"
+        case .chooseSetup: return "choose"
+        case .macSignIn: return "mac-sign-in"
+        case .macCode: return "mac-code"
+        case .macMiaraOffer: return "mac-miara"
+        case .macMiaraApprove: return "mac-approve"
+        case .macChooseChild: return "mac-child"
+        case .macStarting: return "mac-starting"
+        case .macRunning: return "mac-running"
+        case .macDownloadFailed: return "mac-failed"
+        case .otherComputer: return "other"
+        case .codingAgent: return "agent"
         }
     }
 
@@ -349,6 +433,28 @@ struct SetupIslandView: View {
             moveView(error: error)
         case .tour(let page, let bridge):
             tourView(page: page, bridge: bridge)
+        case .chooseSetup:
+            chooseSetupView
+        case .macSignIn(let error):
+            macSignInView(error: error)
+        case .macCode(let error):
+            macCodeView(error: error)
+        case .macMiaraOffer(let error):
+            macMiaraOfferView(error: error)
+        case .macMiaraApprove:
+            macMiaraApproveView
+        case .macChooseChild:
+            macChooseChildView
+        case .macStarting:
+            macStartingView
+        case .macRunning:
+            macRunningView
+        case .macDownloadFailed:
+            macDownloadFailedView
+        case .otherComputer:
+            otherComputerView
+        case .codingAgent:
+            codingAgentView
         }
     }
 
@@ -840,8 +946,9 @@ private struct KeyCap: View {
 // MARK: - Shared controls
 
 /// A shell command shown in monospace with a one-click Copy.
-private struct CommandBox: View {
+struct CommandBox: View {
     let command: String
+    var wraps = false
     @State private var copied = false
 
     var body: some View {
@@ -850,7 +957,8 @@ private struct CommandBox: View {
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(MiaraPalette.charcoalInk)
                 .textSelection(.enabled)
-                .lineLimit(1)
+                .lineLimit(wraps ? nil : 1)
+                .fixedSize(horizontal: false, vertical: wraps)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
             Button(copied ? "Copied" : "Copy") {
@@ -864,7 +972,8 @@ private struct CommandBox: View {
             .foregroundStyle(MiaraPalette.paleOlive)
         }
         .padding(.horizontal, 10)
-        .frame(height: 32)
+        .padding(.vertical, wraps ? 8 : 0)
+        .frame(minHeight: 32)
         .background(MiaraPalette.charcoalGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -975,7 +1084,7 @@ struct SetupToggleRow: View {
     }
 }
 
-private struct SetupField: View {
+struct SetupField: View {
     let placeholder: String
     @Binding var text: String
     var secure: Bool = false
@@ -1001,7 +1110,7 @@ private struct SetupField: View {
     }
 }
 
-private struct SetupTextButton: View {
+struct SetupTextButton: View {
     let title: String
     let action: () -> Void
     init(_ title: String, action: @escaping () -> Void) {
@@ -1032,5 +1141,23 @@ struct SetupPrimaryButtonStyle: ButtonStyle {
             .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1.0) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+
+extension SetupStep {
+    var isOnThisMac: Bool {
+        switch self {
+        case .macSignIn, .macCode, .macMiaraOffer, .macMiaraApprove, .macChooseChild, .macStarting, .macRunning, .macDownloadFailed: return true
+        default: return false
+        }
+    }
+
+    /// Steps that keep looking for a bridge and carry on when one answers.
+    var isWatching: Bool {
+        switch self {
+        case .otherComputer, .codingAgent: return true
+        default: return false
+        }
     }
 }
