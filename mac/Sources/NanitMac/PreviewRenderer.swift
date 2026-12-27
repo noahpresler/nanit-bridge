@@ -7,6 +7,23 @@ import SwiftUI
 /// the menu bar popover states, then quits. Synthetic demo data only ("Maya" is not a real child).
 @MainActor
 enum PreviewRenderer {
+    /// `NANITMAC_DISCOVERY_TEST=1` runs one setup scan, prints what it found and the step it lands on.
+    static func runDiscoveryTestIfRequested() async -> Bool {
+        guard ProcessInfo.processInfo.environment["NANITMAC_DISCOVERY_TEST"] == "1" else { return false }
+        print("tailscale peers:", TailscalePeers.online().map { "\($0.name) \($0.ipv4)" })
+        let d = BridgeDiscovery()
+        let m = SetupIslandModel(discovery: d, preferences: .defaults, showsTour: true)
+        let t0 = Date()
+        m.startScan()
+        while Date().timeIntervalSince(t0) < 8 {
+            if case .finding = m.step {} else { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        print(String(format: "after %.1fs step:", Date().timeIntervalSince(t0)), m.step)
+        for b in d.bridges { print("found:", b.hostName, b.endpoint.baseURLString, "token needed:", b.requiresToken) }
+        return true
+    }
+
     static func runIfRequested() -> Bool {
         guard let dir = ProcessInfo.processInfo.environment["NANITMAC_RENDER_DIR"], !dir.isEmpty else { return false }
         let out = URL(fileURLWithPath: dir)
