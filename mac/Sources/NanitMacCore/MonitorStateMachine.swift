@@ -46,7 +46,7 @@ public struct MonitorStateMachine: Equatable, Sendable {
             stayMutedSuppressionSeconds: TimeInterval = 300.0,
             cryRMSThreshold: Double = 0.24,
             soundActivityRMSThreshold: Double = 0.11,
-            motionThreshold: Double = 0.035
+            motionThreshold: Double = 0.06
         ) {
             self.alertSettleSeconds = alertSettleSeconds
             self.cryingSustainedSeconds = cryingSustainedSeconds
@@ -77,6 +77,13 @@ public struct MonitorStateMachine: Equatable, Sendable {
     public private(set) var autoUnmuteDeadline: Date?
     public private(set) var stayMutedUntil: Date?
     public private(set) var audio: AudioSample = .silent
+
+    /// Steady room sound (white noise, a fan) the monitor learns and ignores.
+    public private(set) var noiseFloor: Double?
+    private var noiseSamples: Int = 0
+    private var audioStartedAt: Date?
+    private var soundActivityStartedAt: Date?
+    private var recentMotionHits: [Date] = []
 
     public private(set) var cryBehavior: CryBehavior = .autoUnmute
     /// True when "Only on home Wi-Fi" is on and this Mac is away from home.
@@ -187,7 +194,7 @@ public struct MonitorStateMachine: Equatable, Sendable {
             recordMotion(at: now)
         }
         if let chosen, chosen.soundActive {
-            recordSoundAlert(at: now)
+            recordSoundHint(at: now)
         }
     }
 
@@ -318,8 +325,21 @@ public struct MonitorStateMachine: Equatable, Sendable {
         }
     }
 
+    /// Frame-difference motion from the live video. One noisy frame (night-vision grain,
+    /// compression) isn't stirring: it takes 3 frames over the threshold within 2.5s.
+    /// A frame where most pixels change is a lighting or night-vision switch, not the baby.
     public mutating func recordVideoMotionScore(_ score: Double, at now: Date) {
-        guard score >= config.motionThreshold else { return }
+        guard score >= config.motionThreshold, score <= 0.5 else { return }
+        recentMotionHits.append(now)
+        recentMotionHits.removeAll { now.timeIntervalSince($0) > 2.5 }
+        if recentMotionHits.count >= 3 {
+            recordMotion(at: now)
+        }
+    }
+
+    /// Nanit's own sound alert fires for any noise, white noise included: it counts as
+    /// stirring, never as crying. Crying comes only from sustained loud live audio.
+    public mutating func recordSoundHint(at now: Date) {
         recordMotion(at: now)
     }
 
@@ -332,9 +352,15 @@ public struct MonitorStateMachine: Equatable, Sendable {
 
     public mutating func recordAudioSample(_ sample: AudioSample, at now: Date) {
         audio = sample
+        let floor = updateNoiseFloor(with: sample.rms)
+        if audioStartedAt == nil { audioStartedAt = now }
         guard shouldShowMonitor else { return }
+        // The first 3s of audio only teach the room's steady sound.
+        if let started = audioStartedAt, now.timeIntervalSince(started) < 3 { return }
+        let overFloor = sample.rms - floor
 
-        if sample.rms >= config.cryRMSThreshold {
+        if sample.rms >= config.cryRMSThreshold && overFloor >= 0.16 {
+            soundActivityStartedAt = nil
             lastAlertActivityAt = now
             activeAlert = .crying
             if cryingStartedAt == nil {
@@ -344,15 +370,22 @@ public struct MonitorStateMachine: Equatable, Sendable {
                 maybeStartAutoUnmuteCountdown(now: now)
             }
         } else {
-            if sample.rms >= config.soundActivityRMSThreshold {
-                lastAlertActivityAt = now
-                if activeAlert == nil {
-                    activeAlert = .motion
+            // Sound clearly above the room's steady noise for 1.2s counts as stirring.
+            if sample.rms >= config.soundActivityRMSThreshold && overFloor >= 0.10 {
+                if soundActivityStartedAt == nil {
+                    soundActivityStartedAt = now
+                } else if let started = soundActivityStartedAt, now.timeIntervalSince(started) >= 1.2 {
+                    lastAlertActivityAt = now
+                    if activeAlert == nil {
+                        activeAlert = .motion
+                    }
                 }
+            } else {
+                soundActivityStartedAt = nil
             }
             cryingStartedAt = nil
             // If crying stopped before countdown finished, cancel auto-unmute cleanly.
-            if let deadline = autoUnmuteDeadline, now < deadline, sample.rms < config.soundActivityRMSThreshold {
+            if let deadline = autoUnmuteDeadline, now < deadline, overFloor < 0.10 {
                 autoUnmuteDeadline = nil
             }
         }
@@ -376,6 +409,28 @@ public struct MonitorStateMachine: Equatable, Sendable {
             autoUnmuteDeadline = nil
             cryingStartedAt = nil
         }
+    }
+
+    /// Learns the room's steady sound. It follows quiet quickly, rises slowly, and never
+    /// rises during sound well above it, so a long cry isn't learned as background.
+    private mutating func updateNoiseFloor(with rms: Double) -> Double {
+        guard let current = noiseFloor else {
+            noiseFloor = min(rms, 0.08)
+            noiseSamples = 1
+            return noiseFloor!
+        }
+        noiseSamples += 1
+        let warmingUp = noiseSamples < 60 // about 4s of audio
+        let next: Double
+        if rms < current {
+            next = current * 0.9 + rms * 0.1
+        } else if rms - current < 0.10 || warmingUp {
+            next = current * (warmingUp ? 0.85 : 0.995) + rms * (warmingUp ? 0.15 : 0.005)
+        } else {
+            next = current
+        }
+        noiseFloor = next
+        return next
     }
 
     private mutating func maybeStartAutoUnmuteCountdown(now: Date) {

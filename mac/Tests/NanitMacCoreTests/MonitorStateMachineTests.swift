@@ -28,6 +28,13 @@ final class MonitorStateMachineTests: XCTestCase {
         )
     }
 
+    /// Four seconds of a quiet room, so the monitor has learned its steady sound.
+    private func warmQuiet(_ sm: inout MonitorStateMachine, endingAt t: Date) {
+        for k in stride(from: 62, through: 1, by: -1) {
+            sm.recordAudioSample(AudioSample(rms: 0.03, bands: [0.05]), at: t.addingTimeInterval(-Double(k) * 0.065))
+        }
+    }
+
     func testAutoOpensCalmOnActiveNapAndHidesWhenAwake() {
         var sm = MonitorStateMachine()
         let now = Date(timeIntervalSince1970: 1_700_003_600)
@@ -67,6 +74,7 @@ final class MonitorStateMachineTests: XCTestCase {
         sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
 
         let loud = AudioSample(rms: 0.42, bands: [0.6, 0.8, 0.7, 0.5, 0.4])
+        warmQuiet(&sm, endingAt: t0)
         sm.recordAudioSample(loud, at: t0)
         XCTAssertEqual(sm.presentationMode, .alert(.crying))
         XCTAssertNil(sm.autoUnmuteDeadline)
@@ -216,6 +224,7 @@ final class MonitorStateMachineTests: XCTestCase {
         sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
 
         let loud = AudioSample(rms: 0.42, bands: [0.6, 0.8, 0.7, 0.5, 0.4])
+        warmQuiet(&sm, endingAt: t0)
         sm.recordAudioSample(loud, at: t0)
         sm.recordAudioSample(loud, at: t0.addingTimeInterval(3.0))
         sm.recordSoundAlert(at: t0.addingTimeInterval(3.1))
@@ -260,6 +269,7 @@ final class MonitorStateMachineTests: XCTestCase {
         XCTAssertTrue(sm.isSnoozed)
 
         let loud = AudioSample(rms: 0.42, bands: [0.6, 0.8, 0.7, 0.5, 0.4])
+        warmQuiet(&sm, endingAt: t0)
         sm.recordAudioSample(loud, at: t0.addingTimeInterval(60))
         sm.recordAudioSample(loud, at: t0.addingTimeInterval(64))
         XCTAssertNil(sm.activeAlert)
@@ -322,5 +332,69 @@ final class MonitorStateMachineTests: XCTestCase {
         p.homeSubnets = ["192.168.1.0/24"]
         p.save(to: store)
         XCTAssertEqual(MonitorPreferences.load(from: store), p)
+    }
+
+    // MARK: - Stirring false alarms
+
+    func testSteadyWhiteNoiseIsLearnedAndNeverStirsOrCries() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        // White-noise machine: rms ~0.30, sampled every 65ms for a minute.
+        for k in 0..<920 {
+            let jitter = (k % 7 == 0) ? 0.04 : 0.0
+            sm.recordAudioSample(AudioSample(rms: 0.30 + jitter, bands: [0.3, 0.3, 0.3, 0.3, 0.3]), at: t0.addingTimeInterval(Double(k) * 0.065))
+        }
+        XCTAssertNil(sm.activeAlert)
+        XCTAssertNil(sm.autoUnmuteDeadline)
+        XCTAssertEqual(sm.presentationMode, .calm)
+
+        // A real cry on top of the white noise still gets through.
+        let t1 = t0.addingTimeInterval(60)
+        for k in 0..<45 {
+            sm.recordAudioSample(AudioSample(rms: 0.62, bands: [0.8, 0.9, 0.8, 0.6, 0.5]), at: t1.addingTimeInterval(Double(k) * 0.065))
+        }
+        XCTAssertEqual(sm.presentationMode, .alert(.crying))
+        XCTAssertNotNil(sm.autoUnmuteDeadline)
+    }
+
+    func testBriefSoundBlipDoesNotStir() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        for k in 0..<80 { sm.recordAudioSample(AudioSample(rms: 0.04, bands: [0.1]), at: t0.addingTimeInterval(Double(k) * 0.065)) }
+        let t1 = t0.addingTimeInterval(6)
+        // A cough or a door: 0.5s of sound.
+        for k in 0..<8 { sm.recordAudioSample(AudioSample(rms: 0.2, bands: [0.4]), at: t1.addingTimeInterval(Double(k) * 0.065)) }
+        sm.recordAudioSample(AudioSample(rms: 0.04, bands: [0.1]), at: t1.addingTimeInterval(0.6))
+        XCTAssertNil(sm.activeAlert)
+        // Sustained sound over 1.2s does.
+        let t2 = t1.addingTimeInterval(5)
+        for k in 0..<25 { sm.recordAudioSample(AudioSample(rms: 0.2, bands: [0.4]), at: t2.addingTimeInterval(Double(k) * 0.065)) }
+        XCTAssertEqual(sm.activeAlert, .motion)
+    }
+
+    func testSingleNoisyFramesAndLightingChangesDoNotStir() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        // Grain: one frame over the threshold every few seconds.
+        for k in 0..<10 { sm.recordVideoMotionScore(0.08, at: t0.addingTimeInterval(Double(k) * 3)) }
+        XCTAssertNil(sm.activeAlert)
+        // Night vision switching on: nearly every pixel changes.
+        for k in 0..<4 { sm.recordVideoMotionScore(0.9, at: t0.addingTimeInterval(40 + Double(k) * 0.5)) }
+        XCTAssertNil(sm.activeAlert)
+        // Real movement: several frames in a row.
+        for k in 0..<3 { sm.recordVideoMotionScore(0.12, at: t0.addingTimeInterval(60 + Double(k) * 0.5)) }
+        XCTAssertEqual(sm.activeAlert, .motion)
+    }
+
+    func testNanitSoundAlertStirsButNeverCriesOrUnmutes() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        sm.recordSoundHint(at: t0)
+        XCTAssertEqual(sm.presentationMode, .alert(.motion))
+        XCTAssertNil(sm.autoUnmuteDeadline)
     }
 }
