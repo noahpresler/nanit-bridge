@@ -15,7 +15,11 @@ public struct DiscoveredBridge: Identifiable, Equatable {
 
     public var roomSummary: String? {
         guard let b = status?.babies.first else { return nil }
-        return MonitorFormatters.roomSummary(tempC: b.roomTempC, humidity: b.humidity)
+        let fahrenheit = TemperaturePreference.useFahrenheit(
+            choice: TemperaturePreference.storedChoice(),
+            bridgeUnit: status?.units?.temperature
+        )
+        return MonitorFormatters.roomSummary(tempC: b.roomTempC, humidity: b.humidity, useFahrenheit: fahrenheit)
     }
 }
 

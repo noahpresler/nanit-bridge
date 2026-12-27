@@ -85,7 +85,7 @@ public final class StatusBarController: NSObject {
     private func updateStatusIcon(napActive: Bool, snoozed: Bool) {
         guard let button = statusItem.button else { return }
         let symbolName = snoozed ? "moon.zzz" : (napActive ? "moon.fill" : "moon")
-        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Miara nap monitor")
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Nanit Notch")
         img?.isTemplate = true
         button.image = img
     }
@@ -152,6 +152,8 @@ struct MenuBarPopoverView: View {
 
     @State private var editingBridge = false
     @State private var choosingSnooze = false
+    @State private var openAtLogin = LoginItemController.isChosen
+    @State private var loginNeedsApproval = LoginItemController.isChosen && LoginItemController.needsApproval
     @State private var draftURL = ""
     @State private var draftToken = ""
 
@@ -240,6 +242,30 @@ struct MenuBarPopoverView: View {
                     )
                 )
                 PopoverToggleRow(
+                    title: "Open at login",
+                    isOn: Binding(
+                        get: { openAtLogin },
+                        set: { on in
+                            LoginItemController.setEnabled(on)
+                            openAtLogin = on
+                            loginNeedsApproval = on && LoginItemController.needsApproval
+                        }
+                    )
+                )
+                if loginNeedsApproval {
+                    HStack {
+                        Text("macOS needs your OK")
+                            .font(MiaraFonts.sans(11.5))
+                            .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                        Spacer()
+                        Button("Open Login Items") { LoginItemController.openSystemSettings() }
+                            .buttonStyle(.plain)
+                            .font(MiaraFonts.sans(11.5, weight: .medium))
+                            .foregroundStyle(MiaraPalette.paleOlive)
+                    }
+                    .padding(.horizontal, 8)
+                }
+                PopoverToggleRow(
                     title: "Only on home Wi-Fi",
                     isOn: Binding(
                         get: { model.preferences.onlyOnHomeWiFi },
@@ -270,7 +296,7 @@ struct MenuBarPopoverView: View {
                     title: model.useFahrenheit ? "Use Celsius (°C)" : "Use Fahrenheit (°F)",
                     shortcut: nil
                 ) {
-                    model.useFahrenheit.toggle()
+                    model.setUseFahrenheit(!model.useFahrenheit)
                 }
 
                 if miaraConnect.canConnect {

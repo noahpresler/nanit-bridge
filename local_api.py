@@ -14,6 +14,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -246,6 +247,9 @@ class LocalMonitorServer:
         self._miara_read_supported: bool = client is not None
         self._miara_open_sleeps: dict[str, str] = {}
         self._miara_poll_task: asyncio.Task | None = None
+        # °F or °C to match the family's Miara units (oz → °F, ml → °C); None until known.
+        self._temperature_unit: str | None = None
+        self._units_checked_at: float = 0.0
         self._listener_attached = False
         self._bonjour_proc: subprocess.Popen | None = None
         self._host_display_name: str = local_host_display_name()
@@ -310,7 +314,26 @@ class LocalMonitorServer:
         snap["host_name"] = self._host_display_name
         snap["version"] = bridge_version()
         snap["update"] = self.updates.status() if self.updates is not None else dict(NO_UPDATES)
+        if self._temperature_unit:
+            snap["units"] = {"temperature": self._temperature_unit}
         return snap
+
+    async def refresh_miara_units_once(self) -> None:
+        """Miara keeps the family's amount unit (units.volume on GET /status); °F goes with oz, °C with ml."""
+        if not self._miara_read_supported or self.client is None:
+            return
+        child_ids = sorted({cid for cid in self.monitor.children.values() if cid})
+        if not child_ids:
+            return
+        try:
+            res = await asyncio.to_thread(self.client.request, "GET", f"/status?child_id={child_ids[0]}")
+        except Exception:
+            return
+        volume = ((res or {}).get("units") or {}).get("volume")
+        unit = {"oz": "F", "ml": "C"}.get(volume)
+        if unit and unit != self._temperature_unit:
+            self._temperature_unit = unit
+            await self.broadcast_status()
 
     def _on_monitor_event(self, payload: dict[str, Any]) -> None:
         if not self._websockets:
@@ -369,6 +392,9 @@ class LocalMonitorServer:
     async def _miara_poll_loop(self) -> None:
         try:
             while self._miara_read_supported:
+                if time.monotonic() - self._units_checked_at > 1800:
+                    self._units_checked_at = time.monotonic()
+                    await self.refresh_miara_units_once()
                 await self.poll_miara_open_sleeps_once()
                 if not self._miara_read_supported:
                     return

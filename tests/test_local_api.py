@@ -300,6 +300,35 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
             local_api.os.environ.pop("NANIT_TRUST_TAILNET", None)
             local_api.tailnet_owner_login, local_api.tailnet_login_for = orig_owner, orig_whois
 
+    async def test_temperature_unit_follows_miara_volume_unit(self):
+        calls = []
+        def request(method, path):
+            calls.append(path)
+            return {"units": {"volume": "oz"}}
+        # Stop the server's own Miara read loop so it can't race these calls.
+        task = self.server._miara_poll_task
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+            self.server._miara_poll_task = None
+        self.server.client = SimpleNamespace(request=request)
+        self.server._miara_read_supported = True
+        orig = self.server.monitor.children
+        try:
+            self.server.monitor.children = {"baby-1": "child-1"}
+            self.assertNotIn("units", self.server._status_payload())
+            await self.server.refresh_miara_units_once()
+            self.assertEqual(self.server._status_payload()["units"], {"temperature": "F"})
+            self.assertEqual(calls, ["/status?child_id=child-1"])
+            self.server.client = SimpleNamespace(request=lambda m, p: {"units": {"volume": "ml"}})
+            await self.server.refresh_miara_units_once()
+            self.assertEqual(self.server._status_payload()["units"], {"temperature": "C"})
+        finally:
+            self.server.monitor.children = orig
+
     def test_tailscale_address_ranges(self):
         self.assertTrue(local_api.is_tailscale_ip("100.64.0.1"))
         self.assertTrue(local_api.is_tailscale_ip("100.127.255.254"))

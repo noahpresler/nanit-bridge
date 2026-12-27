@@ -61,7 +61,12 @@ final class SetupIslandController {
             guard let self else { return }
             LoginItemController.setEnabled(result.startAtLogin)
             self.onComplete(result)
-            self.close(animated: true)
+            if result.startAtLogin && LoginItemController.needsApproval {
+                // macOS wants an OK in System Settings before it opens the app at login.
+                self.model?.step = .loginItemApproval
+            } else {
+                self.close(animated: true)
+            }
         }
         model.onClose = { [weak self] in
             self?.close(animated: true)

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_SRC="$ROOT/build/NanitMac.app"
-APP_DST="/Applications/NanitMac.app"
+APP_SRC="$ROOT/build/Nanit Notch.app"
+APP_DST="/Applications/Nanit Notch.app"
 PLIST="$HOME/Library/LaunchAgents/com.getmiara.nanitmac.plist"
 
 if [ ! -d "$APP_SRC" ]; then
@@ -22,7 +22,7 @@ cat > "$PLIST" <<PLIST
 <dict>
   <key>Label</key><string>com.getmiara.nanitmac</string>
   <key>ProgramArguments</key>
-  <array><string>/Applications/NanitMac.app/Contents/MacOS/NanitMac</string></array>
+  <array><string>/Applications/Nanit Notch.app/Contents/MacOS/NanitMac</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>
 </dict>

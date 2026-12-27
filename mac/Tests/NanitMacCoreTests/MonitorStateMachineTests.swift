@@ -397,4 +397,18 @@ final class MonitorStateMachineTests: XCTestCase {
         XCTAssertEqual(sm.presentationMode, .alert(.motion))
         XCTAssertNil(sm.autoUnmuteDeadline)
     }
+
+    func testTemperatureUnitDefaultsToFahrenheitAndFollowsMiaraUnlessChosen() {
+        XCTAssertTrue(TemperaturePreference.useFahrenheit(choice: nil, bridgeUnit: nil))
+        XCTAssertTrue(TemperaturePreference.useFahrenheit(choice: nil, bridgeUnit: "F"))
+        XCTAssertFalse(TemperaturePreference.useFahrenheit(choice: nil, bridgeUnit: "C"))
+        XCTAssertTrue(TemperaturePreference.useFahrenheit(choice: true, bridgeUnit: "C"))
+        XCTAssertFalse(TemperaturePreference.useFahrenheit(choice: false, bridgeUnit: "F"))
+
+        let json = #"{"ok":true,"babies":[],"units":{"temperature":"C"}}"#.data(using: .utf8)!
+        let decoded = try? BridgeJSONDecoder.make().decode(BridgeStatusResponse.self, from: json)
+        XCTAssertEqual(decoded?.units?.temperature, "C")
+        let old = #"{"ok":true,"babies":[]}"#.data(using: .utf8)!
+        XCTAssertNil((try? BridgeJSONDecoder.make().decode(BridgeStatusResponse.self, from: old))?.units)
+    }
 }

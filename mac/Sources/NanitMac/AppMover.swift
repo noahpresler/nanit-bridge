@@ -43,6 +43,7 @@ enum AppMover {
         }
         Thread.sleep(forTimeInterval: 0.6)
 
+        removeOldNamedCopy(except: destination)
         do {
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.trashItem(at: destination, resultingItemURL: nil)
@@ -63,6 +64,42 @@ enum AppMover {
         NSWorkspace.shared.openApplication(at: destination, configuration: config) { _, _ in
             Task { @MainActor in NSApp.terminate(nil) }
         }
+    }
+
+    /// The app was called NanitMac before 1.5. A copy left under that name in Applications would
+    /// open at login next to this one, so move it to the Trash (quitting it first).
+    static func removeOldNamedCopy(except current: URL = URL(fileURLWithPath: Bundle.main.bundlePath)) {
+        let old = URL(fileURLWithPath: "/Applications/NanitMac.app")
+        guard old.standardizedFileURL != current.standardizedFileURL,
+              FileManager.default.fileExists(atPath: old.path),
+              Bundle(url: old)?.bundleIdentifier == Bundle.main.bundleIdentifier else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        where app.processIdentifier != me && app.bundleURL?.standardizedFileURL == old.standardizedFileURL {
+            app.terminate()
+        }
+        try? FileManager.default.trashItem(at: old, resultingItemURL: nil)
+    }
+
+    /// An install updated from before 1.5 still sits at /Applications/NanitMac.app (Sparkle keeps
+    /// the old folder name). Rename it to "Nanit Notch.app" and reopen from there.
+    /// Returns true when it relaunched, so the caller stops starting up.
+    static func renameOldInstallIfNeeded() -> Bool {
+        let current = URL(fileURLWithPath: Bundle.main.bundlePath).standardizedFileURL
+        let old = URL(fileURLWithPath: "/Applications/NanitMac.app").standardizedFileURL
+        let renamed = URL(fileURLWithPath: "/Applications/Nanit Notch.app")
+        guard current == old, !FileManager.default.fileExists(atPath: renamed.path) else { return false }
+        do {
+            try FileManager.default.moveItem(at: old, to: renamed)
+        } catch {
+            return false
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: renamed, configuration: config) { _, _ in
+            Task { @MainActor in NSApp.terminate(nil) }
+        }
+        return true
     }
 
     /// Called at launch in the moved copy: ejects the disk image it came from.

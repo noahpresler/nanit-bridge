@@ -1745,7 +1745,7 @@ def pair_mac(env_path: Path = ENV_FILE) -> int:
     name = local_api.local_host_display_name()
     link = local_api.build_pairing_link(primary_url=primary, token=token, fallbacks=fallbacks, name=name)
 
-    print("Open or paste this pairing link in Miara nap monitor on your other Mac:\n")
+    print("Open or paste this pairing link in Nanit Notch on your other Mac:\n")
     print(f"  {link}\n")
     print(f"Bridge address: {primary}")
     if fallbacks:

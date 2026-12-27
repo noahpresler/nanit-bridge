@@ -166,7 +166,7 @@ After a restart, `.venv/bin/python bridge.py status` says whether it's running a
 
 If you work on a Mac during naps, [mac/](mac/) is a native macOS Dynamic Island / notch viewer that auto-opens whenever a nap is active, grows on motion or crying (muted by default, with 1-click **Listen** or **Stay muted**), and detaches into a moveable pinned PiP window.
 
-- **Install:** Download `NanitMac.dmg` from [Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and open it — it automatically finds `nanit-bridge` on this Mac or your home Wi-Fi.
+- **Install:** Download `NanitNotch.dmg` from [Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and open it — it automatically finds `nanit-bridge` on this Mac or your home Wi-Fi.
 - **Pair a second / remote Mac (e.g. over Tailscale):** run `.venv/bin/python bridge.py pair` on the computer running `nanit-bridge` and open the printed `nanitmac://connect?…` link on your MacBook.
 - **Guided setup with an AI coding agent:** this repo ships a `nanit-setup` agent skill ([skills/nanit-setup/SKILL.md](skills/nanit-setup/SKILL.md) / `.claude-plugin/plugin.json`) that walks through setting up `nanit-bridge`, Tailscale pairing, and `NanitMac` step by step.
 - See [mac/README.md](mac/README.md) for building from source and Sparkle automatic updates.

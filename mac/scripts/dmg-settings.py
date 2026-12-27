@@ -1,8 +1,8 @@
-# dmgbuild settings for NanitMac.dmg: porcelain window, app on the left, Applications on the right.
-# Usage: dmgbuild -s scripts/dmg-settings.py -D app=build/NanitMac.app "Miara nap monitor" build/NanitMac.dmg
+# dmgbuild settings for NanitNotch.dmg: porcelain window, app on the left, Applications on the right.
+# Usage: dmgbuild -s scripts/dmg-settings.py -D app="build/Nanit Notch.app" "Nanit Notch" build/NanitNotch.dmg
 import os.path
 
-app = defines.get("app", "build/NanitMac.app")  # noqa: F821 (provided by dmgbuild)
+app = defines.get("app", "build/Nanit Notch.app")  # noqa: F821 (provided by dmgbuild)
 branding = os.path.join(os.path.dirname(os.path.abspath(app)), "..", "Branding")
 
 format = "UDZO"

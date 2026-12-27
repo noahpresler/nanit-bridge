@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$ROOT/build/NanitMac.app"
+APP_DIR="$ROOT/build/Nanit Notch.app"
 CONTENTS="$APP_DIR/Contents"
 
-VERSION="${VERSION:-1.4.0}"
+VERSION="${VERSION:-1.5.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 MAKE_DMG="${MAKE_DMG:-0}"
@@ -81,9 +81,9 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>NanitMac</string>
+  <string>Nanit Notch</string>
   <key>CFBundleDisplayName</key>
-  <string>Miara nap monitor</string>
+  <string>Nanit Notch</string>
   <key>CFBundleIdentifier</key>
   <string>com.getmiara.nanitmac</string>
   <key>CFBundleVersion</key>
@@ -101,7 +101,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>LSUIElement</key>
   <true/>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Miara nap monitor discovers and connects to nanit-bridge on your home Wi-Fi or Tailscale to show live nap status and video.</string>
+  <string>Nanit Notch discovers and connects to nanit-bridge on your home Wi-Fi or Tailscale to show live nap status and video.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_nanit-bridge._tcp</string>
@@ -150,17 +150,17 @@ else
   codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
 fi
 
-rm -f "$ROOT/build/NanitMac.zip"
-(cd "$ROOT/build" && ditto -c -k --sequesterRsrc --keepParent NanitMac.app NanitMac.zip)
-echo "Built $APP_DIR and $ROOT/build/NanitMac.zip"
+rm -f "$ROOT/build/NanitNotch.zip"
+(cd "$ROOT/build" && ditto -c -k --sequesterRsrc --keepParent "Nanit Notch.app" NanitNotch.zip)
+echo "Built $APP_DIR and $ROOT/build/NanitNotch.zip"
 
 if [ "$MAKE_DMG" = "1" ]; then
-  DMG_OUT="$ROOT/build/NanitMac.dmg"
+  DMG_OUT="$ROOT/build/NanitNotch.dmg"
   rm -f "$DMG_OUT"
   DMGBUILD="${DMGBUILD:-$(command -v dmgbuild || true)}"
   if [ -n "$DMGBUILD" ]; then
     # Porcelain window: app on the left, Applications on the right, "drag, then open" steps.
-    "$DMGBUILD" -s "$ROOT/scripts/dmg-settings.py" -D app="$APP_DIR" "Miara nap monitor" "$DMG_OUT"
+    "$DMGBUILD" -s "$ROOT/scripts/dmg-settings.py" -D app="$APP_DIR" "Nanit Notch" "$DMG_OUT"
   else
     echo "dmgbuild not found (pip install dmgbuild); building a plain DMG."
     DMG_STAGE="$ROOT/build/dmg-stage"
@@ -168,7 +168,7 @@ if [ "$MAKE_DMG" = "1" ]; then
     mkdir -p "$DMG_STAGE"
     cp -R "$APP_DIR" "$DMG_STAGE/"
     ln -s /Applications "$DMG_STAGE/Applications"
-    hdiutil create -volname "Miara nap monitor" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
+    hdiutil create -volname "Nanit Notch" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
     rm -rf "$DMG_STAGE"
   fi
   case "$SIGN_ID" in

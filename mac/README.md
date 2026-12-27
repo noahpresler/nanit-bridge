@@ -1,4 +1,4 @@
-# Miara nap monitor for Mac (`NanitMac`)
+# Nanit Notch for Mac
 
 A native macOS notch / Dynamic Island viewer for your Nanit camera, powered by [nanit-bridge](https://github.com/noahpresler/nanit-bridge).
 
@@ -16,15 +16,15 @@ A native macOS notch / Dynamic Island viewer for your Nanit camera, powered by [
 
 ## Install
 
-1. Download **`NanitMac.dmg`** from [GitHub Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and drag **NanitMac** to **Applications**.
-2. Open **NanitMac** — if `nanit-bridge` is running on this Mac or your home Wi-Fi, onboarding finds it automatically in one click.
+1. Download **`NanitNotch.dmg`** from [GitHub Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and drag **Nanit Notch** to **Applications**.
+2. Open **Nanit Notch** — if `nanit-bridge` is running on this Mac or your home Wi-Fi, onboarding finds it automatically in one click.
 3. For a **remote Mac (over Tailscale)**: on the computer running `nanit-bridge`, run:
    ```sh
    .venv/bin/python bridge.py pair
    ```
    Then open or paste the printed `nanitmac://connect?…` link on your other Mac.
 
-*(If a preview release isn't Apple-notarized yet, run `xattr -cr /Applications/NanitMac.app` once before opening.)*
+*(If a preview release isn't Apple-notarized yet, run `xattr -cr "/Applications/Nanit Notch.app"` once before opening.)*
 
 ## Build from source
 
@@ -34,7 +34,7 @@ Requires macOS 14+ and Xcode 15.3+ / Swift 5.10+:
 cd mac
 swift test
 ./scripts/build-app.sh
-open build/NanitMac.app
+open "build/Nanit Notch.app"
 ```
 
 ## License
