@@ -30,6 +30,7 @@ import urllib.request
 
 # Same public key as SPARKLE_PUBLIC_KEY in mac/scripts/build-app.sh.
 PUBLIC_KEY = "Sg8+s04U1aHR5qqyqaNVTAR4Hs7Q5Gp9r9BDsPgRpDc="
+UPSTREAM_GIT = "https://github.com/noahpresler/nanit-bridge.git"
 BASE_URL = "https://github.com/noahpresler/nanit-bridge/releases/latest/download/"
 MANIFEST = ".nanit-release.json"
 MAX_TARBALL = 200 * 1024 * 1024
@@ -194,17 +195,22 @@ def _inside(repo: str, rel: str) -> str:
     return os.path.join(root, rel)
 
 
-def plan_overlay(repo: str, release: dict, manifest: dict | None, adopt: bool) -> dict:
+def plan_overlay(repo: str, release: dict, manifest: dict | None, adopt: bool, history=None) -> dict:
     """Decide, without writing, what to add/replace/remove and what conflicts.
 
     baseline = the hash the release before this one shipped for a file, from the
     manifest recorded at the last update. A file is "edited by the owner" when
     it differs from that baseline. With no manifest there is no baseline: a file
     that already exists and differs is treated as possibly edited, and stops the
-    update, unless the owner asked to adopt (take the release's version)."""
+    update, unless the owner asked to adopt (take the release's version).
+
+    Without a manifest the baseline comes from upstream's git history instead
+    (`history.lookup`): a differing file whose git blob id was once upstream's
+    content at that path is unedited and is replaced; any other is an edit."""
     base = (manifest or {}).get("files", {})
     have_baseline = manifest is not None
     write, conflicts, kept, remove, notices = [], [], [], [], []
+    unknown = {}  # no manifest: rel -> bytes, decided by upstream history below
     for rel in sorted(release):
         if skipped(rel):
             if rel.startswith(".github/"):
@@ -237,7 +243,7 @@ def plan_overlay(repo: str, release: dict, manifest: dict | None, adopt: bool) -
         if adopt:
             write.append(rel)
         elif not have_baseline:
-            conflicts.append(rel)
+            unknown[rel] = cur
         elif rel not in base:
             conflicts.append(rel)  # file the updater never shipped, now in the release
         elif cur_h == base[rel]:
@@ -260,7 +266,100 @@ def plan_overlay(repo: str, release: dict, manifest: dict | None, adopt: bool) -
                 remove.append(rel)
             else:
                 kept.append(rel)
+    if not have_baseline and not adopt:
+        gone = {}  # tracked files the release no longer has
+        for rel in _tracked(repo):
+            if rel in release or skipped(rel) or rel in unknown:
+                continue
+            try:
+                with open(_inside(repo, rel), "rb") as f:
+                    gone[rel] = f.read()
+            except (OSError, UpdateError):
+                continue
+        if unknown or gone:
+            if history is None:
+                raise UpdateError("upstream history is needed and not available")
+            seen = history.lookup(list(unknown) + list(gone))
+            for rel, cur in unknown.items():
+                (write if _known(cur, seen.get(rel, ())) else conflicts).append(rel)
+            for rel, cur in gone.items():
+                if _known(cur, seen.get(rel, ())):
+                    remove.append(rel)
     return {"write": write, "conflicts": conflicts, "kept": kept, "remove": remove, "workflow_changed": notices}
+
+
+def blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _known(data: bytes, ids) -> bool:
+    """Was this content, or its line-ending twin, ever upstream's at that path?
+    (The exec bit is not part of a blob id, so it never matters here.)"""
+    if blob_id(data) in ids:
+        return True
+    lf = data.replace(b"\r\n", b"\n")
+    crlf = lf.replace(b"\n", b"\r\n")
+    return blob_id(lf) in ids or blob_id(crlf) in ids
+
+
+def _tracked(repo: str) -> list:
+    r = subprocess.run(["git", "-C", repo, "ls-files", "-z"], capture_output=True)
+    if r.returncode != 0:
+        return []
+    return [p for p in r.stdout.decode("utf-8", "replace").split("\0") if p]
+
+
+class History:
+    """Blob ids upstream's main ever had at given paths. Ids only: the clone is
+    blobless, bare, in a temp folder, and nothing in it is checked out or run."""
+
+    def __init__(self, url: str):
+        self.url = url
+        self._dir = None
+
+    def _clone(self):
+        import tempfile
+        self._dir = tempfile.mkdtemp(prefix="nanit-history-")
+        r = subprocess.run(
+            ["git", "clone", "--quiet", "--bare", "--filter=blob:none", "--single-branch",
+             "--branch", "main", "--no-tags", self.url, self._dir],
+            capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise UpdateError("could not fetch nanit-bridge history: " + r.stderr.strip()[:200])
+
+    def lookup(self, paths: list) -> dict:
+        if self._dir is None:
+            self._clone()
+        out = {}
+        # -m and --full-history: a merge's changes against each parent count.
+        r = subprocess.run(
+            ["git", "-C", self._dir, "log", "-m", "--full-history", "--raw", "--no-abbrev",
+             "--no-renames", "-z", "--format=", "--", *paths],
+            capture_output=True, timeout=300)
+        if r.returncode != 0:
+            raise UpdateError("could not read nanit-bridge history")
+        parts = r.stdout.decode("utf-8", "replace").split("\0")
+        i = 0
+        while i < len(parts):
+            meta = parts[i]
+            if not meta.startswith(":"):
+                i += 1
+                continue
+            fields = meta[1:].split()
+            if len(fields) < 5 or i + 1 >= len(parts):
+                i += 1
+                continue
+            old, new, status = fields[2], fields[3], fields[4]
+            path = parts[i + 1]
+            out.setdefault(path, set()).update(x for x in (old, new) if set(x) != {"0"})
+            i += 2
+        return out
+
+    def close(self):
+        if self._dir:
+            import shutil
+            shutil.rmtree(self._dir, ignore_errors=True)
+            self._dir = None
 
 
 def apply_overlay(repo: str, release: dict, plan: dict, meta: dict) -> None:
@@ -332,7 +431,7 @@ def commit_and_push(repo: str, meta: dict, author_name: str, author_email: str, 
 
 def run(repo: str, assets_dir: str | None = None, adopt: bool = False, push: bool = False,
         author_name: str = "", author_email: str = "", branch: str | None = None,
-        public_key: str = PUBLIC_KEY) -> dict:
+        public_key: str = PUBLIC_KEY, history_url: str = UPSTREAM_GIT) -> dict:
     bridge_json = fetch("bridge.json", assets_dir)
     sig = fetch("bridge.json.sig", assets_dir)
     verify_signature(bridge_json, sig, public_key)
@@ -357,7 +456,11 @@ def run(repo: str, assets_dir: str | None = None, adopt: bool = False, push: boo
     verify_tarball(tarball, meta)
     release = read_release_files(tarball)
 
-    plan = plan_overlay(repo, release, manifest, adopt)
+    history = History(history_url)
+    try:
+        plan = plan_overlay(repo, release, manifest, adopt, history)
+    finally:
+        history.close()
     out = {"version": have, "latest": meta["version"], "workflow_changed": plan["workflow_changed"]}
     if plan["conflicts"]:
         out.update(status="conflict", conflicts=plan["conflicts"], baseline=manifest is not None)

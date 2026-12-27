@@ -62,14 +62,18 @@ You'll need about 15 minutes, once. Everything happens in a web browser.
 
 If you changed one of the files yourself and a new release changes it too, the Action doesn't overwrite it. It opens one issue in your repository naming the files, and waits. To take the release's version anyway, open **Actions**, **Update from nanit-bridge**, **Run workflow**, tick **Replace changed files**, and run it. It can't change the files in `.github/workflows` (GitHub doesn't let it), so a change to the Action itself needs the manual step below.
 
-**Update a copy made before this existed.** Your copy doesn't have the Action yet, so do this once, in a terminal. Clone your copy, then run these inside it. They unpack the newest source over your files and keep your history:
+**Update a copy made before this existed.** Your copy doesn't have the Action yet, so do this once, in a terminal. It adds the two files the Action needs, and the Action brings in the rest on its first run. Clone your copy, then run these inside it:
 
 ```sh
-curl -L https://github.com/noahpresler/nanit-bridge/archive/refs/heads/main.tar.gz | tar -xz --strip-components=1
-git add -A && git commit -m "Update nanit-bridge" && git push
+mkdir -p .github/workflows
+curl -L -o .github/workflows/update-from-upstream.yml https://raw.githubusercontent.com/noahpresler/nanit-bridge/main/.github/workflows/update-from-upstream.yml
+curl -L -o vercel_update.py https://raw.githubusercontent.com/noahpresler/nanit-bridge/main/vercel_update.py
+git add -A && git commit -m "Add the update workflow" && git push
 ```
 
-Vercel redeploys on its own. If you changed any file on purpose, look at `git diff` before the commit and keep your side. If you'd rather not use a terminal, delete the project (below), click the Deploy button again, and redo step 7. Both ways get the Action. The first time the Action runs it has no record of what your copy looked like before, so if any file differs from the release it stops and opens the issue above rather than guess.
+Then open **Actions**, **Update from nanit-bridge**, **Run workflow**. If you'd rather not use a terminal, delete the project (below), click the Deploy button again, and redo step 7: a fresh copy has the Action from the start.
+
+The first time the Action runs, it has no record of what your copy looked like, so it compares each file with the history of this repository. A file that matches something this repository once had is replaced. A file that doesn't match anything it ever had is yours: the Action leaves it, stops, and opens the issue above. If it can't reach GitHub it just tries again the next day.
 
 **Check one thing once.** Vercel's free plan only deploys a private repository's commit when you are the commit's author, so the Action authors its commits as your GitHub account. After the first automatic update, open **Deployments** in your Vercel project and check that a new one started. If none did, update by hand as above and [open an issue](https://github.com/noahpresler/nanit-bridge/issues).
 

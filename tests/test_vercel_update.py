@@ -84,7 +84,38 @@ class Base(unittest.TestCase):
         return os.path.exists(os.path.join(self.repo, rel))
 
     def go(self, **kw):
+        kw.setdefault("history_url", getattr(self, "history_url", os.path.join(self.tmp.name, "no-such-history.git")))
         return vu.run(self.repo, self.assets, public_key=PUB, **kw)
+
+    def make_upstream(self, commits, merge=False):
+        """A bare repo standing in for noahpresler/nanit-bridge main.
+        commits: list of {path: bytes}; each is the full tree of one commit.
+        merge=True adds a side branch merged in before the last commit."""
+        work = os.path.join(self.tmp.name, "upstream-work")
+        os.mkdir(work)
+        sh(work, "git", "init", "-q", "-b", "main")
+        for k, v in (("user.name", "U"), ("user.email", "u@example.com")):
+            sh(work, "git", "config", k, v)
+
+        def put(tree):
+            for f in os.listdir(work):
+                if f != ".git":
+                    os.remove(os.path.join(work, f))
+            for rel, data in tree.items():
+                with open(os.path.join(work, rel), "wb") as f:
+                    f.write(data)
+            sh(work, "git", "add", "-A")
+            sh(work, "git", "commit", "-q", "--allow-empty", "-m", "c")
+
+        for i, tree in enumerate(commits):
+            if merge and i == len(commits) - 1:
+                sh(work, "git", "checkout", "-q", "-b", "side", "HEAD~1")
+                put(dict(commits[i - 1], **{"side.py": b"side\n"}))
+                sh(work, "git", "checkout", "-q", "main")
+                sh(work, "git", "merge", "-q", "--no-ff", "-m", "m", "side")
+            put(tree)
+        self.history_url = os.path.join(self.tmp.name, "upstream.git")
+        sh(self.tmp.name, "git", "clone", "-q", "--bare", work, self.history_url)
 
 
 class Verify(Base):
@@ -151,9 +182,10 @@ class Verify(Base):
 
 
 class Overlay(Base):
-    def test_no_manifest_stops_on_files_that_differ(self):
-        # An older copy: no version.py, no manifest. Anything that already
-        # exists and differs might be the owner's edit.
+    def test_no_manifest_stops_on_files_that_were_never_upstream(self):
+        # An older copy: no version.py, no manifest. A file whose content was
+        # never upstream's at that path is the owner's edit.
+        self.make_upstream([V1])
         self.write({"app.py": b"mine\n", "bridge.py": b"b2\n"})
         make_assets(self.assets, "1.5.0", V2)
         out = self.go()
@@ -163,6 +195,13 @@ class Overlay(Base):
         self.assertEqual(self.read("app.py"), b"mine\n")
         self.assertFalse(self.exists("new.py"))
         self.assertFalse(self.exists(vu.MANIFEST))
+
+    def test_no_manifest_history_unavailable_is_an_error(self):
+        self.write({"app.py": b"mine\n"})
+        make_assets(self.assets, "1.5.0", V2)
+        with self.assertRaisesRegex(vu.UpdateError, "history"):
+            self.go()
+        self.assertEqual(self.read("app.py"), b"mine\n")
 
     def test_adopt_replaces_and_records_manifest(self):
         self.write({"app.py": b"mine\n"})
@@ -256,6 +295,72 @@ class Overlay(Base):
         self.assertEqual(os.listdir(outside), [])
 
 
+class FreshCopy(Base):
+    """A copy made by the Deploy button: a plain snapshot of some upstream
+    commit, no manifest, no shared history."""
+
+    MID = {"app.py": b"app-mid\n", "bridge.py": b"b1\n", "old.py": b"old\n", "run.sh": b"#!/bin/sh\n"}
+
+    def snapshot(self, files):
+        sh(self.repo, "git", "init", "-q", "-b", "main")
+        for k, v in (("user.name", "Owner"), ("user.email", "1+owner@users.noreply.github.com")):
+            sh(self.repo, "git", "config", k, v)
+        self.write(files)
+        sh(self.repo, "git", "add", "-A")
+        sh(self.repo, "git", "commit", "-q", "-m", "copy")
+
+    def test_copy_from_a_commit_between_tags_updates_cleanly(self):
+        self.make_upstream([V1, self.MID, V2])
+        self.snapshot(dict(self.MID, **{"notes.txt": b"mine\n"}))
+        make_assets(self.assets, "1.5.0", V2)
+        out = self.go()
+        self.assertEqual(out["status"], "updated")
+        self.assertEqual(self.read("app.py"), b"app2\n")
+        self.assertEqual(self.read("bridge.py"), b"b2\n")
+        self.assertTrue(self.exists("new.py"))
+        self.assertFalse(self.exists("old.py"))      # upstream's own file, gone from the release
+        self.assertEqual(self.read("notes.txt"), b"mine\n")  # never upstream's: left alone
+        self.assertTrue(self.exists(vu.MANIFEST))
+
+    def test_one_edited_file_conflicts_alone(self):
+        self.make_upstream([V1, self.MID, V2])
+        self.snapshot(dict(self.MID, **{"app.py": b"app-mine\n"}))
+        make_assets(self.assets, "1.5.0", V2)
+        out = self.go()
+        self.assertEqual(out["status"], "conflict")
+        self.assertEqual(out["conflicts"], ["app.py"])
+        self.assertEqual(self.read("bridge.py"), b"b1\n")   # nothing written
+        self.assertTrue(self.exists("old.py"))
+
+    def test_history_with_a_merge_is_read(self):
+        self.make_upstream([V1, self.MID, V2], merge=True)
+        self.snapshot(self.MID)
+        make_assets(self.assets, "1.5.0", V2)
+        self.assertEqual(self.go()["status"], "updated")
+
+    def test_line_endings_do_not_count_as_an_edit(self):
+        self.make_upstream([V1, self.MID, V2])
+        self.snapshot(dict(self.MID, **{"app.py": b"app-mid\r\n"}))
+        make_assets(self.assets, "1.5.0", V2)
+        self.assertEqual(self.go()["status"], "updated")
+
+    def test_exec_bit_does_not_count_as_an_edit(self):
+        self.make_upstream([V1, self.MID, V2])
+        self.snapshot(self.MID)
+        os.chmod(os.path.join(self.repo, "run.sh"), 0o644)
+        make_assets(self.assets, "1.5.0", dict(V2, **{"run.sh": b"#!/bin/sh\necho\n"}))
+        self.assertEqual(self.go()["status"], "updated")
+        self.assertTrue(os.access(os.path.join(self.repo, "run.sh"), os.X_OK))
+
+    def test_history_unavailable_changes_nothing(self):
+        self.snapshot(self.MID)
+        make_assets(self.assets, "1.5.0", V2)
+        with self.assertRaisesRegex(vu.UpdateError, "history"):
+            self.go()
+        self.assertEqual(self.read("app.py"), b"app-mid\n")
+        self.assertFalse(self.exists(vu.MANIFEST))
+
+
 class EndToEnd(Base):
     """A bare remote and a copy, the way the workflow runs the script."""
 
@@ -285,6 +390,19 @@ class EndToEnd(Base):
         self.assertEqual(len(log), 2)
         self.assertEqual(log[0], "owner <42+owner@users.noreply.github.com>|owner|Update nanit-bridge to 1.5.0")
         self.assertIn("app2", sh(self.remote, "git", "show", "main:app.py"))
+
+    def test_fresh_copy_without_manifest_pushes_one_update(self):
+        # Drop the manifest the setUp run made: a copy straight from the Deploy button.
+        sh(self.repo, "git", "rm", "-q", vu.MANIFEST)
+        sh(self.repo, "git", "commit", "-qm", "as cloned")
+        sh(self.repo, "git", "push", "-q", "origin", "HEAD:main")
+        self.make_upstream([V1, V2])
+        make_assets(self.assets, "1.5.0", V2)
+        out = self.go(push=True, branch="main", author_name="owner", author_email="42+owner@users.noreply.github.com")
+        self.assertEqual(out["status"], "updated")
+        self.assertEqual(len(self.remote_log()), 3)
+        self.assertIn(vu.MANIFEST, sh(self.remote, "git", "ls-tree", "--name-only", "main"))
+        self.assertNotIn("old.py", sh(self.remote, "git", "ls-tree", "--name-only", "main"))
 
     def test_already_current_makes_no_commit(self):
         out = self.go(push=True, branch="main")
