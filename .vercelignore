@@ -8,3 +8,6 @@ requirements-video.txt
 mac/
 .claude-plugin/
 skills/
+updater.py
+bootguard.py
+version.py

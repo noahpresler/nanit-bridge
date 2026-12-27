@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 bridge.log
+.update/
 *.pem
 
 # Where the last sync time lives. It's yours, not the template's.

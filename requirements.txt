@@ -1,2 +1,3 @@
 requests>=2.31
 aionanit==1.14.1
+cryptography>=42
