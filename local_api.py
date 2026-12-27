@@ -60,11 +60,7 @@ def build_pairing_link(
 
 def detect_tailscale_endpoints(port: int) -> tuple[str | None, str | None]:
     """Return `(serve_https_url, tailscale_http_url)` if Tailscale is active on this machine."""
-    ts_bin = shutil.which("tailscale") or (
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").exists()
-        else None
-    )
+    ts_bin = tailscale_binary()
     if not ts_bin:
         return None, None
     serve_url: str | None = None
@@ -90,11 +86,18 @@ def detect_tailscale_endpoints(port: int) -> tuple[str | None, str | None]:
 
 
 def tailscale_binary() -> str | None:
-    return shutil.which("tailscale") or (
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").exists()
-        else None
-    )
+    """The Tailscale CLI. launchd's PATH leaves out Homebrew, so check the usual places too."""
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    for candidate in (
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
 
 
 _TAILNET_CACHE: dict[str, tuple[float, str | None]] = {}
