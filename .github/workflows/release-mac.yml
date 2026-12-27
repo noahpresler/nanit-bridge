@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: true
-        default: "1.1.0"
+        default: "1.2.0"
 
 permissions:
   contents: write
@@ -112,7 +112,10 @@ jobs:
             echo "Sparkle sign_update binary not found; skipping appcast.xml."
             exit 0
           fi
-          SIG_OUT="$(echo "$SPARKLE_KEY" | "$SIGN_UPDATE" --ed-key-file - mac/build/NanitMac.zip)"
+          KEY_FILE="$RUNNER_TEMP/sparkle_key"
+          printf '%s' "$SPARKLE_KEY" > "$KEY_FILE"
+          SIG_OUT="$("$SIGN_UPDATE" --ed-key-file "$KEY_FILE" mac/build/NanitMac.zip)"
+          rm -f "$KEY_FILE"
           LENGTH="$(stat -f%z mac/build/NanitMac.zip)"
           PUB_DATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
           python3 - "$VERSION" "$BUILD_NUMBER" "$PUB_DATE" "$REPO" "$TAG" "$LENGTH" "$SIG_OUT" <<'PY'
@@ -163,5 +166,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            gh release create "$TAG" "${ASSETS[@]}" --title "Miara nap monitor v${VERSION}" --notes "$NOTES"
+            gh release create "$TAG" "${ASSETS[@]}" --title "Miara nap monitor v${VERSION}" --notes "$NOTES" --latest
           fi

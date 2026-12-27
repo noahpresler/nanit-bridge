@@ -5,12 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/build/NanitMac.app"
 CONTENTS="$APP_DIR/Contents"
 
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 MAKE_DMG="${MAKE_DMG:-0}"
 FEED_URL="${SPARKLE_FEED_URL:-https://github.com/noahpresler/nanit-bridge/releases/latest/download/appcast.xml}"
-SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
+# Public half of the release signing key (private half is the SPARKLE_PRIVATE_ED_KEY repo secret).
+# Baked into every build so anyone who installs NanitMac gets automatic updates.
+SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_ED_KEY:-Sg8+s04U1aHR5qqyqaNVTAR4Hs7Q5Gp9r9BDsPgRpDc=}"
 
 echo "Building NanitMac ${VERSION} (build ${BUILD_NUMBER}, universal=${UNIVERSAL})..."
 cd "$ROOT"
@@ -68,6 +70,8 @@ if [ -n "$SPARKLE_PUBLIC_KEY" ]; then
   EXTRA_PLIST+="  <key>SUFeedURL</key><string>${FEED_URL}</string>"$'\n'
   EXTRA_PLIST+="  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>"$'\n'
   EXTRA_PLIST+="  <key>SUEnableAutomaticChecks</key><true/>"$'\n'
+  EXTRA_PLIST+="  <key>SUAutomaticallyUpdate</key><true/>"$'\n'
+  EXTRA_PLIST+="  <key>SUScheduledCheckInterval</key><integer>21600</integer>"$'\n'
 fi
 
 cat > "$CONTENTS/Info.plist" <<PLIST
