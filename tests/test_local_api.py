@@ -305,6 +305,15 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
         def request(method, path):
             calls.append(path)
             return {"units": {"volume": "oz"}}
+        # Stop the server's own Miara read loop so it can't race these calls.
+        task = self.server._miara_poll_task
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+            self.server._miara_poll_task = None
         self.server.client = SimpleNamespace(request=request)
         self.server._miara_read_supported = True
         orig = self.server.monitor.children
