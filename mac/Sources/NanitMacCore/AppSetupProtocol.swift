@@ -91,7 +91,7 @@ public struct AppSetupLineBuffer: Sendable {
 
 /// Where the bridge is downloaded from and installed to.
 public enum BridgeInstallLayout {
-    public static let fallbackVersion = "1.3.0"
+    public static let fallbackVersion = "1.6.0"
 
     public static func sourceURL(appVersion: String) -> URL {
         URL(string: "https://github.com/noahpresler/nanit-bridge/archive/refs/tags/mac-v\(appVersion).tar.gz")!

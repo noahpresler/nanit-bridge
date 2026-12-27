@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: true
-        default: "1.5.0"
+        default: "1.6.0"
 
 permissions:
   contents: write
@@ -209,6 +209,7 @@ jobs:
 
           - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in nanit-bridge
           - Setup opens as a larger island in the notch: find the bridge, confirm When baby cries (Unmute after 5s / Stay muted) and Only on home Wi-Fi, then a short tour
+          - Updates the bridge too: asks once, then the bridge keeps itself up to date while the baby is awake, and goes back if a new version doesn't start
           - New icon and a guided install window: drag to Applications, then open it; opening it from the disk image offers to move it
           - Macs signed in to the same Tailscale account connect with no pairing link
           - Now called Nanit Notch (your existing install is renamed on update)

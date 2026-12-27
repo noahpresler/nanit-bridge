@@ -272,6 +272,20 @@ struct MenuBarPopoverView: View {
                         set: { model.setOnlyOnHomeWiFi($0) }
                     )
                 )
+                if let update = model.bridgeUpdate, update.state != "unsupported" {
+                    PopoverToggleRow(
+                        title: "Keep bridge updated",
+                        isOn: Binding(get: { update.auto }, set: { model.setKeepBridgeUpdated($0) })
+                    )
+                    if let bridgeUpdateNote = updateNote(update) {
+                        Text(bridgeUpdateNote)
+                            .font(MiaraFonts.sans(11.5))
+                            .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                    }
+                }
                 if model.preferences.onlyOnHomeWiFi && model.state.awayFromHome && model.canSaveCurrentNetwork {
                     HStack {
                         Spacer()
@@ -390,6 +404,15 @@ struct MenuBarPopoverView: View {
         .padding(14)
         .frame(width: 248)
         .background(MiaraPalette.charcoalGreen)
+    }
+
+    private func updateNote(_ update: BridgeUpdateInfo) -> String? {
+        switch update.state {
+        case "waiting": return isNapActive ? "Updates when \(babyName) is awake" : "Updates in a quiet moment"
+        case "installing": return "Installing an update"
+        case "failed": return "The last update didn’t work. It tries again tomorrow."
+        default: return nil
+        }
     }
 
     private var headerDetail: String {

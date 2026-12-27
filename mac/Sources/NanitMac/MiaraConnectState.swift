@@ -8,7 +8,7 @@ public final class MiaraConnectState: ObservableObject {
     @Published public var canConnect = false
 
     func refresh() {
-        guard BridgeInstaller.isInstalled else { canConnect = false; return }
+        guard BridgeInstaller.isPresent else { canConnect = false; return }
         Task {
             let m = await AppSetupProcess.first("status")
             canConnect = m.status == "ok" && m.miara == false

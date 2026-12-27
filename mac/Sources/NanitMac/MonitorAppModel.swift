@@ -17,6 +17,9 @@ public final class MonitorAppModel: ObservableObject {
     @Published public private(set) var endpoint: BridgeEndpointConfig
     @Published public private(set) var activeBaseURLString: String
     @Published public private(set) var preferences: MonitorPreferences
+    /// The bridge's latest answer, and what it says about updating itself (nil on older bridges).
+    @Published public private(set) var lastStatus: BridgeStatusResponse?
+    @Published public private(set) var bridgeUpdate: BridgeUpdateInfo?
     /// True while the first-run setup island is on screen; the monitor island stays out of its way.
     @Published public var setupActive: Bool = false
     public let player: WebRTCPlayerController
@@ -134,6 +137,8 @@ public final class MonitorAppModel: ObservableObject {
             applyUnits(response.units)
             let wasConnected = state.bridgeConnected
             state.applyBridgeStatus(response, now: t)
+            bridgeUpdate = response.update
+            lastStatus = response
             if !wasConnected { refreshHomeNetwork() }
         case .motion(_, let at):
             state.recordMotion(at: max(at, t))
@@ -213,6 +218,16 @@ public final class MonitorAppModel: ObservableObject {
         newPrefs.save()
         state.setCryBehavior(newPrefs.cryBehavior)
         refreshHomeNetwork()
+    }
+
+    public func setKeepBridgeUpdated(_ on: Bool) {
+        guard let before = bridgeUpdate else { return }
+        bridgeUpdate = BridgeUpdateInfo(auto: on, choice: on ? "on" : "off", latest: before.latest, state: on ? before.state : "idle", message: nil)
+        let client = bridgeClient
+        Task {
+            // If the bridge didn't take it, the switch goes back.
+            bridgeUpdate = (try? await client.setUpdate(["auto": on])) ?? before
+        }
     }
 
     public func setCryBehavior(_ behavior: CryBehavior) {
@@ -375,6 +390,10 @@ extension MonitorAppModel {
     /// Preview renderer only: set the state machine directly.
     func debugSetState(_ newState: MonitorStateMachine) {
         state = newState
+    }
+
+    func debugSetBridgeUpdate(_ info: BridgeUpdateInfo?) {
+        bridgeUpdate = info
     }
 }
 #endif

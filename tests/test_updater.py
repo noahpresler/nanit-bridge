@@ -577,7 +577,7 @@ class Controller(unittest.TestCase):
 
     def test_waits_while_someone_is_asleep_then_installs(self):
         awake = [False]
-        c = self.make(idle=lambda: awake[0])
+        c = self.make(idle=lambda asked=False: awake[0])
         self.now = 200
         c.step()
         self.assertEqual((c.state, c.latest, self.applied), ("waiting", "1.5.0", []))
@@ -636,7 +636,7 @@ class Controller(unittest.TestCase):
 
     def test_now_queues_an_update_even_when_unset_but_still_waits(self):
         awake = [False]
-        c = self.make(env={}, idle=lambda: awake[0])
+        c = self.make(env={}, idle=lambda asked=False: awake[0])
         self.assertEqual(c.configure(now=True)["choice"], "unset")
         c.step()
         self.assertEqual((c.state, self.applied), ("waiting", []))

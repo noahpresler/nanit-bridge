@@ -25,6 +25,8 @@ enum SetupStep: Equatable {
     case macDownloadFailed
     case otherComputer
     case codingAgent
+    /// The bridge that answered is older than this app.
+    case bridgeUpdate(BridgeUpdatePhase, DiscoveredBridge)
 }
 
 /// Everything the setup island decides, handed back when the parent finishes.
@@ -59,13 +61,19 @@ final class SetupIslandModel: ObservableObject {
     private var tokenBridge: DiscoveredBridge?
 
     let discovery: BridgeDiscovery
+    let updater: BridgeUpdater
+    /// Opened only to ask about an update: close afterwards instead of going on to preferences.
+    var updateOnly = false
+    /// One question per setup, whatever the answer.
+    private var askedToUpdate = false
     let showsTour: Bool
     var onFinish: (SetupResult) -> Void = { _ in }
     var onClose: () -> Void = {}
     private var cancellables: Set<AnyCancellable> = []
 
-    init(discovery: BridgeDiscovery, preferences: MonitorPreferences, showsTour: Bool) {
+    init(discovery: BridgeDiscovery, updater: BridgeUpdater, preferences: MonitorPreferences, showsTour: Bool) {
         self.discovery = discovery
+        self.updater = updater
         self.cryBehavior = preferences.cryBehavior
         self.onlyOnHomeWiFi = preferences.onlyOnHomeWiFi
         self.startAtLogin = showsTour ? true : LoginItemController.isEnabled
@@ -80,6 +88,15 @@ final class SetupIslandModel: ObservableObject {
             guard let self, case .success(let bridge) = await self.discovery.probeEndpoint(config, hostHint: "This Mac") else { return nil }
             return bridge
         }
+
+        updater.$phase
+            .compactMap { $0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] phase in
+                guard let self, case .bridgeUpdate(_, let bridge) = self.step else { return }
+                self.step = .bridgeUpdate(phase, bridge)
+            }
+            .store(in: &cancellables)
 
         // The view observes this model, not the discovery object, so discovery's progress
         // is forwarded here; otherwise the island never leaves "Looking for your bridge".
@@ -147,6 +164,14 @@ final class SetupIslandModel: ObservableObject {
             step = .connect(error: nil, needsToken: true)
             return
         }
+        if !askedToUpdate, !updater.isBusy, BridgeUpdater.plan(for: bridge) != .none {
+            askToUpdate(bridge)
+            return
+        }
+        showPreferences(bridge)
+    }
+
+    private func showPreferences(_ bridge: DiscoveredBridge) {
         onHomeWiFiNow = Self.isHomeLAN(bridge)
         step = .preferences(bridge)
         loadSnapshot(for: bridge)
@@ -171,7 +196,7 @@ final class SetupIslandModel: ObservableObject {
             rescanTask = nil
             discovery.stopScan()
         }
-        if step.isOnThisMac, !old.isOnThisMac, flow.autoStartsInstall { flow.startInstall() }
+        if step.isOnThisMac, !old.isOnThisMac, flow.autoStartsInstall, !flow.reconnectOnly { flow.startInstall() }
     }
 
     func chooseThisMac() { step = .macSignIn(error: nil) }
@@ -258,6 +283,30 @@ final class SetupIslandModel: ObservableObject {
                 step = .connect(error: "No bridge answered at \(host).", needsToken: isTokenStep)
             }
         }
+    }
+
+    // MARK: Bridge update
+
+    func askToUpdate(_ bridge: DiscoveredBridge) {
+        askedToUpdate = true
+        if BridgeUpdater.plan(for: bridge) == .showCommand {
+            step = .bridgeUpdate(.otherComputer, bridge)
+            updater.start(bridge)
+        } else {
+            step = .bridgeUpdate(.offer, bridge)
+        }
+    }
+
+    func updateBridge(_ bridge: DiscoveredBridge) { updater.start(bridge) }
+
+    func skipBridgeUpdate(_ bridge: DiscoveredBridge) {
+        BridgeUpdater.decline()
+        updater.stopWatching()
+        continueAfterUpdate(bridge)
+    }
+
+    func continueAfterUpdate(_ bridge: DiscoveredBridge) {
+        if updateOnly { closeSetup() } else { showPreferences(bridge) }
     }
 
     // MARK: Move
@@ -380,6 +429,15 @@ struct SetupIslandView: View {
         case .macDownloadFailed: return "mac-failed"
         case .otherComputer: return "other"
         case .codingAgent: return "agent"
+        case .bridgeUpdate(let phase, _):
+            switch phase {
+            case .offer: return "update-offer"
+            case .updating: return "update-running"
+            case .waiting: return "update-waiting"
+            case .done: return "update-done"
+            case .failed: return "update-failed"
+            case .otherComputer: return "update-other"
+            }
         }
     }
 
@@ -460,6 +518,8 @@ struct SetupIslandView: View {
             otherComputerView
         case .codingAgent:
             codingAgentView
+        case .bridgeUpdate(let phase, let bridge):
+            bridgeUpdateView(phase, bridge: bridge)
         }
     }
 
