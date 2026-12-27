@@ -1,6 +1,30 @@
 # nanit-bridge
 
-Sends your Nanit camera's sleeps to [Miara](https://getmiara.com) as they happen, with the nursery's temperature and humidity.
+A self-hosted bridge for your Nanit camera. It runs on a computer you leave on (or free on Vercel, if you only want it for Miara) and does two things. Use either one, or both:
+
+- **[Nanit Notch](#nanit-notch-for-mac):** a Mac app that puts the live camera in your MacBook's notch and opens when a nap starts. You don't need a Miara account.
+- **[Miara](https://getmiara.com) (optional):** a free baby tracker. The bridge can log sleeps there as they happen, with the nursery's temperature and humidity.
+
+> **Unofficial.** Nanit has no public API. This uses the calls the Nanit app makes, as mapped by the [ha-nanit](https://github.com/wealthystudent/ha-nanit) project (it uses that project's `aionanit` library). Nanit can change them at any time, and this stops working until someone catches up. Nanit's terms may not allow it. Use it for your own account, and don't make it your only monitor.
+
+## Nanit Notch for Mac
+
+The notch opens when a nap starts, grows when the baby moves or cries, and closes when the nap ends. It's muted by default. If crying lasts, it counts down five seconds and turns the sound on, unless you click **Stay muted** or switch that off. You can pin the video as a window and put it anywhere. On a display without a notch it's a small pill at the top.
+
+1. Download [`NanitNotch.dmg`](https://github.com/noahpresler/nanit-bridge/releases/latest/download/NanitNotch.dmg) and drag **Nanit Notch** to **Applications**. It needs macOS 14 or later.
+2. Open it. It looks for a bridge on this Mac and your home Wi-Fi. If there isn't one, it can set one up on this Mac, no Terminal needed.
+3. When it offers to connect Miara, connect it or skip it. The camera works either way.
+
+Opening on its own needs a Nanit plan with sleep tracking (Nanit Insights). Live video needs the bridge on [a computer that stays on](#on-a-computer-that-stays-on), not Vercel.
+
+- **On another Mac:** install the app there too. It looks for your bridge on home Wi-Fi and your [Tailscale](https://tailscale.com). If it doesn't find it, run `.venv/bin/python bridge.py pair` on the computer running the bridge and open the `nanitmac://connect?…` link it prints on the other Mac.
+- **Away from home:** both computers need Tailscale.
+- **With a coding agent:** the [`nanit-setup` skill](skills/nanit-setup/SKILL.md) walks it through the bridge, pairing and the app.
+- **Build it yourself:** see [mac/README.md](mac/README.md).
+
+## What it sends to Miara
+
+Only if you connect it.
 
 - **Sleeps.** When Nanit sees the baby fall asleep, Miara shows a sleep that's still going. When Nanit sees them wake, the sleep gets its end. Once Nanit finishes its own record of that sleep, Miara takes Nanit's final times. It stays one entry the whole way through.
 - **What you log in the Nanit app.** Diapers (wet, dirty, mixed or dry), bottles (amount and formula or breast milk), nursing (each side's time), pumping, and naps typed in by hand. Change one in Nanit within two days and it changes in Miara too. Setup asks whether you want these. Log each one in one app, not both: Miara can't tell that a diaper logged twice is the same one.
@@ -10,8 +34,6 @@ Sends your Nanit camera's sleeps to [Miara](https://getmiara.com) as they happen
 - **Deleted in Nanit:** a bridge can't delete in Miara. Delete it in Miara too.
 
 Built from the [miara-bridge](https://github.com/noahpresler/miara-bridge) template.
-
-> **Unofficial.** Nanit has no public API. This uses the calls the Nanit app makes, as mapped by the [ha-nanit](https://github.com/wealthystudent/ha-nanit) project (it uses that project's `aionanit` library). Nanit can change them at any time, and this stops working until someone catches up. Nanit's terms may not allow it. Use it for your own account.
 
 ## Pick where it runs
 
@@ -33,7 +55,7 @@ The times on each sleep end up the same either way: once Nanit finishes its own 
 
 You can start on Vercel and move to a computer later. Stop the Vercel one first (see **To stop it** under [On Vercel](#on-vercel-free-no-computer-needed)), so the two don't both send.
 
-Either way you need a Nanit camera with sleep tracking (Nanit Insights; without it you get room readings only) and the Miara app, signed in to your family.
+Either way you need a Nanit camera. Logging sleeps needs Nanit's sleep tracking (Nanit Insights; without it you get room readings only) and the Miara app, signed in to your family. On Vercel, Miara is required, because there's no live video for Nanit Notch to show.
 
 ## On Vercel: free, no computer needed
 
@@ -103,7 +125,7 @@ cd nanit-bridge
 ./install.sh
 ```
 
-It gets Python ready if this computer needs it, then walks you through four steps:
+It gets Python ready if this computer needs it, then walks you through setup. After you sign in to Nanit, it asks whether to log to Miara too. Say no and it skips steps 2 to 4 and only asks whether to keep running in the background.
 
 1. **Sign in to Nanit.** Email, password, and the code Nanit sends you. The password is used once and never saved. What's saved is the sign-in Nanit gives back, in `~/.config/nanit-bridge/session.json`, readable only by you. That sign-in is full access to your Nanit account, so don't copy it anywhere. If you think it leaked, change your Nanit password and run `./install.sh` again.
 2. **Connect to Miara.** It opens Miara in your browser (over SSH or with no screen, it prints the link to open elsewhere). Sign in, check the code, choose the child and approve. Pasting a token made in the app still works if that fails.
@@ -178,15 +200,6 @@ On a Mac it starts again whenever you log in. For a Mac that's always on, like a
 - **Logging in after a restart.** System Settings → Users & Groups → "Automatically log in as". With FileVault on, macOS can't log in by itself. Updates still unlock and come back on their own, and for a restart of your own, `sudo fdesetup authrestart` does the same. After any other restart, log in once and it carries on.
 
 After a restart, `.venv/bin/python bridge.py status` says whether it's running and when it last checked Nanit.
-
-### Mac notch nap monitor (`NanitMac`)
-
-If you work on a Mac during naps, [mac/](mac/) is a native macOS Dynamic Island / notch viewer that auto-opens whenever a nap is active, grows on motion or crying (muted by default, with 1-click **Listen** or **Stay muted**), and detaches into a moveable pinned PiP window.
-
-- **Install:** Download `NanitNotch.dmg` from [Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and open it — it automatically finds `nanit-bridge` on this Mac or your home Wi-Fi.
-- **Pair a second / remote Mac (e.g. over Tailscale):** run `.venv/bin/python bridge.py pair` on the computer running `nanit-bridge` and open the printed `nanitmac://connect?…` link on your MacBook.
-- **Guided setup with an AI coding agent:** this repo ships a `nanit-setup` agent skill ([skills/nanit-setup/SKILL.md](skills/nanit-setup/SKILL.md) / `.claude-plugin/plugin.json`) that walks through setting up `nanit-bridge`, Tailscale pairing, and `NanitMac` step by step.
-- See [mac/README.md](mac/README.md) for building from source and Sparkle automatic updates.
 
 ## How it decides what a sleep is
 
