@@ -36,11 +36,15 @@ jobs:
 
       - name: Import Developer ID certificate (optional)
         id: cert
-        if: ${{ secrets.APPLE_DEVELOPER_ID_P12 != '' && secrets.APPLE_DEVELOPER_ID_PASSWORD != '' }}
         env:
           P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
           P12_PASS: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
         run: |
+          if [ -z "$P12_B64" ] || [ -z "$P12_PASS" ]; then
+            echo "No Developer ID secrets configured; building ad-hoc signed preview."
+            echo "identity=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           security create-keychain -p "ci-keychain" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
@@ -68,12 +72,16 @@ jobs:
         run: ./scripts/build-app.sh
 
       - name: Notarize DMG and zip (optional)
-        if: ${{ steps.cert.outputs.identity != '' && secrets.APPLE_NOTARY_KEY_P8 != '' }}
         env:
+          SIGN_ID: ${{ steps.cert.outputs.identity }}
           KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
           KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
+          if [ -z "$SIGN_ID" ] || [ -z "$KEY_B64" ] || [ -z "$KEY_ID" ] || [ -z "$ISSUER_ID" ]; then
+            echo "Skipping notarization (secrets not configured)."
+            exit 0
+          fi
           echo "$KEY_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
           xcrun notarytool submit mac/build/NanitMac.dmg \
             --key "$RUNNER_TEMP/AuthKey.p8" \
@@ -88,40 +96,50 @@ jobs:
             --wait
 
       - name: Generate Sparkle appcast.xml (optional)
-        if: ${{ secrets.SPARKLE_PRIVATE_ED_KEY != '' }}
         env:
           SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
           BUILD_NUMBER: ${{ steps.ver.outputs.build }}
+          REPO: ${{ github.repository }}
         run: |
+          if [ -z "$SPARKLE_KEY" ]; then
+            echo "Skipping appcast.xml (SPARKLE_PRIVATE_ED_KEY not configured)."
+            exit 0
+          fi
           SIGN_UPDATE="$(find mac/.build/artifacts -name sign_update -type f | head -n 1)"
-          if [ -n "$SIGN_UPDATE" ]; then
-            SIG_OUT="$(echo "$SPARKLE_KEY" | "$SIGN_UPDATE" --ed-key-file - mac/build/NanitMac.zip)"
-            LENGTH="$(stat -f%z mac/build/NanitMac.zip)"
-            PUB_DATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
-            cat > mac/build/appcast.xml <<XML
-          <?xml version="1.0" encoding="utf-8"?>
+          if [ -z "$SIGN_UPDATE" ]; then
+            echo "Sparkle sign_update binary not found; skipping appcast.xml."
+            exit 0
+          fi
+          SIG_OUT="$(echo "$SPARKLE_KEY" | "$SIGN_UPDATE" --ed-key-file - mac/build/NanitMac.zip)"
+          LENGTH="$(stat -f%z mac/build/NanitMac.zip)"
+          PUB_DATE="$(date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+          python3 - "$VERSION" "$BUILD_NUMBER" "$PUB_DATE" "$REPO" "$TAG" "$LENGTH" "$SIG_OUT" <<'PY'
+          import sys
+          ver, build, pub, repo, tag, length, sig = sys.argv[1:8]
+          xml = f"""<?xml version="1.0" encoding="utf-8"?>
           <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
             <channel>
               <title>Miara nap monitor</title>
               <item>
-                <title>Version ${VERSION}</title>
-                <pubDate>${PUB_DATE}</pubDate>
-                <sparkle:version>${BUILD_NUMBER}</sparkle:version>
-                <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+                <title>Version {ver}</title>
+                <pubDate>{pub}</pubDate>
+                <sparkle:version>{build}</sparkle:version>
+                <sparkle:shortVersionString>{ver}</sparkle:shortVersionString>
                 <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
                 <enclosure
-                  url="https://github.com/${{ github.repository }}/releases/download/${TAG}/NanitMac.zip"
-                  length="${LENGTH}"
+                  url="https://github.com/{repo}/releases/download/{tag}/NanitMac.zip"
+                  length="{length}"
                   type="application/octet-stream"
-                  ${SIG_OUT}
+                  {sig}
                 />
               </item>
             </channel>
           </rss>
-          XML
-          fi
+          """
+          open("mac/build/appcast.xml", "w").write(xml)
+          PY
 
       - name: Publish GitHub Release
         env:
@@ -135,10 +153,10 @@ jobs:
           fi
           NOTES="Miara nap monitor for macOS (${VERSION}) — universal binary (Apple Silicon & Intel).
 
-          - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in \`nanit-bridge\`
-          - Grows smoothly on baby motion or crying with a 3-second auto-unmute countdown and one-click **Stay muted**
-          - Moveable pinned PiP mode (**Pin** to drag anywhere on screen)
-          - Zero-config onboarding: auto-discovers \`nanit-bridge\` on this Mac or home Wi-Fi, or pairs remotely with \`python bridge.py pair\`"
+          - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in nanit-bridge
+          - Grows smoothly on motion or crying with a 3-second auto-unmute countdown and one-click Stay muted
+          - Moveable pinned PiP mode (Pin to drag anywhere on screen)
+          - Zero-config onboarding: auto-discovers nanit-bridge on this Mac or home Wi-Fi, or pairs remotely with python bridge.py pair"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
