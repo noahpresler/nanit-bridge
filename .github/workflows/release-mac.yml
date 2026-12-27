@@ -154,7 +154,10 @@ jobs:
           NOTES="Miara nap monitor for macOS (${VERSION}) — universal binary (Apple Silicon & Intel).
 
           - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in nanit-bridge
-          - Grows smoothly on motion or crying with a 3-second auto-unmute countdown and one-click Stay muted
+          - Setup opens as a larger island in the notch: find the bridge, confirm When baby cries (Unmute after 5s / Stay muted) and Only on home Wi-Fi, then a short tour
+          - Only on home Wi-Fi: away from home, naps stay closed and offline errors stay hidden; ⌥⌘N still opens the monitor
+          - Pause alerts for 30 min, 1 hour, 2 hours or the rest of the day from the menu bar, with Resume now
+          - Grows smoothly on motion or crying with a 5-second auto-unmute countdown and one-click Stay muted
           - Moveable pinned PiP mode (Pin to drag anywhere on screen)
           - Zero-config onboarding: auto-discovers nanit-bridge on this Mac or home Wi-Fi, or pairs remotely with python bridge.py pair"
           if gh release view "$TAG" >/dev/null 2>&1; then

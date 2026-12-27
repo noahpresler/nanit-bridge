@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import NanitMacCore
+import Network
 
 @MainActor
 public final class MonitorAppModel: ObservableObject {
@@ -12,14 +13,21 @@ public final class MonitorAppModel: ObservableObject {
 
     @Published public private(set) var endpoint: BridgeEndpointConfig
     @Published public private(set) var activeBaseURLString: String
+    @Published public private(set) var preferences: MonitorPreferences
+    /// True while the first-run setup island is on screen; the monitor island stays out of its way.
+    @Published public var setupActive: Bool = false
     public let player: WebRTCPlayerController
 
     private var bridgeClient: BridgeClient
     private var tickTimer: Timer?
     private var hoverOutTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
+    private let pathMonitor = NWPathMonitor()
+
+    private static let snoozeKey = "NanitSnoozedUntil"
 
     public init(endpoint: BridgeEndpointConfig = BridgeEndpointConfig()) {
+        self.preferences = MonitorPreferences.load()
         self.endpoint = endpoint
         self.activeBaseURLString = endpoint.baseURLString
         self.bridgeClient = BridgeClient(config: endpoint)
@@ -46,6 +54,18 @@ public final class MonitorAppModel: ObservableObject {
             guard let self else { return }
             self.state.recordVideoMotionScore(score, at: Date())
         }
+
+        state.setCryBehavior(preferences.cryBehavior)
+        if let until = UserDefaults.standard.object(forKey: Self.snoozeKey) as? Date, until > Date() {
+            state.snooze(until: until)
+        }
+
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshHomeNetwork()
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "com.getmiara.nanitmac.path"))
     }
 
     public func start() {
@@ -58,11 +78,13 @@ public final class MonitorAppModel: ObservableObject {
             onEndpointResolved: { [weak self] resolved in
                 Task { @MainActor in
                     self?.activeBaseURLString = resolved.baseURLString
+                    self?.refreshHomeNetwork()
                 }
             },
             onOffline: { [weak self] retryIn, reason in
                 Task { @MainActor in
                     self?.state.markBridgeOffline(retryInSeconds: retryIn, reason: reason)
+                    self?.refreshHomeNetwork()
                     self?.syncPlayerConnection()
                 }
             }
@@ -90,9 +112,13 @@ public final class MonitorAppModel: ObservableObject {
         let t = Date()
         now = t
         let wasMuted = state.isMuted
+        let wasSnoozed = state.isSnoozed
         state.tick(now: t)
         if state.isMuted != wasMuted {
             syncPlayerAudio()
+        }
+        if wasSnoozed && !state.isSnoozed {
+            UserDefaults.standard.removeObject(forKey: Self.snoozeKey)
         }
         syncPlayerConnection()
     }
@@ -102,7 +128,9 @@ public final class MonitorAppModel: ObservableObject {
         now = t
         switch event {
         case .status(let response):
+            let wasConnected = state.bridgeConnected
             state.applyBridgeStatus(response, now: t)
+            if !wasConnected { refreshHomeNetwork() }
         case .motion(_, let at):
             state.recordMotion(at: max(at, t))
         case .sound(_, let at):
@@ -157,6 +185,85 @@ public final class MonitorAppModel: ObservableObject {
 
     private func syncPlayerAudio() {
         player.setAudio(muted: state.isMuted, volume: state.volume)
+    }
+
+    // MARK: - Preferences, home Wi-Fi, snooze
+
+    public func updatePreferences(_ newPrefs: MonitorPreferences) {
+        preferences = newPrefs
+        newPrefs.save()
+        state.setCryBehavior(newPrefs.cryBehavior)
+        refreshHomeNetwork()
+    }
+
+    public func setCryBehavior(_ behavior: CryBehavior) {
+        var p = preferences
+        p.cryBehavior = behavior
+        updatePreferences(p)
+    }
+
+    /// Turning "Only on home Wi-Fi" on while at home also saves this network as home.
+    public func setOnlyOnHomeWiFi(_ enabled: Bool) {
+        var p = preferences
+        p.onlyOnHomeWiFi = enabled
+        if enabled && !state.awayFromHome {
+            p.homeSubnets = Self.mergedSubnets(p.homeSubnets, HomeNetwork.currentInterfaces().map(\.subnet))
+        }
+        updatePreferences(p)
+    }
+
+    /// Saves the networks this Mac is on now as home.
+    public func useCurrentNetworkAsHome() {
+        var p = preferences
+        p.homeSubnets = Self.mergedSubnets(p.homeSubnets, HomeNetwork.currentInterfaces().map(\.subnet))
+        updatePreferences(p)
+    }
+
+    public var canSaveCurrentNetwork: Bool {
+        !HomeNetwork.currentInterfaces().isEmpty
+    }
+
+    private static func mergedSubnets(_ saved: [String], _ current: [IPv4Subnet]) -> [String] {
+        var out = saved
+        for s in current.map(\.description) where !out.contains(s) {
+            out.append(s)
+        }
+        // Keep the list short: the most recent eight networks.
+        return Array(out.suffix(8))
+    }
+
+    private func refreshHomeNetwork() {
+        let away: Bool
+        if preferences.onlyOnHomeWiFi {
+            away = !HomeNetwork.isAtHome(
+                bridgeURL: activeBaseURLString,
+                bridgeConnected: state.bridgeConnected,
+                interfaceAddresses: HomeNetwork.currentInterfaces().map(\.address),
+                homeSubnets: preferences.homeSubnets.compactMap(IPv4Subnet.init)
+            )
+        } else {
+            away = false
+        }
+        if away != state.awayFromHome {
+            state.setAwayFromHome(away)
+            syncPlayerConnection()
+            syncPlayerAudio()
+        }
+    }
+
+    public func snooze(_ preset: SnoozePreset) {
+        let until = preset.endDate(from: Date())
+        UserDefaults.standard.set(until, forKey: Self.snoozeKey)
+        state.snooze(until: until)
+        syncPlayerConnection()
+        syncPlayerAudio()
+    }
+
+    public func resumeAlerts() {
+        UserDefaults.standard.removeObject(forKey: Self.snoozeKey)
+        state.resumeAlerts()
+        syncPlayerConnection()
+        syncPlayerAudio()
     }
 
     // MARK: - User Actions
@@ -242,3 +349,12 @@ public final class MonitorAppModel: ObservableObject {
         }
     }
 }
+
+#if DEBUG
+extension MonitorAppModel {
+    /// Preview renderer only: set the state machine directly.
+    func debugSetState(_ newState: MonitorStateMachine) {
+        state = newState
+    }
+}
+#endif

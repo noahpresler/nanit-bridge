@@ -6,9 +6,12 @@ A native macOS notch / Dynamic Island viewer for your Nanit camera, powered by [
 
 - **Auto-opens during naps:** Appears as quiet matte-black wings flanking the MacBook hardware notch (or a top-center floating pill on external displays) whenever a nap is active, and hides cleanly when baby is awake.
 - **Zero extra Nanit connections:** Connects to `nanit-bridge`'s shared `MediaRelay` over direct WebRTC, never stealing the camera stream from Miara iOS.
-- **Grows on motion or sound:** Muted by default with live waveform bars. Gentle movement expands the monitor in warm amber without unmuting; sustained crying expands in clay with a 3-second auto-unmute countdown and a one-click **Stay muted** cancel button.
+- **Grows on motion or sound:** Muted by default with live waveform bars. Gentle movement expands the monitor in warm amber without unmuting; sustained crying expands in clay and, by default, unmutes after a 5-second countdown with a one-click **Stay muted** cancel (or choose to always stay muted).
+- **Only on home Wi-Fi:** Away from home, naps don’t open the monitor and offline errors stay hidden; ⌥⌘N still opens it. No Location Services prompt.
+- **Pause alerts:** 30 min, 1 hour, 2 hours or rest of day from the menu bar moon, with one-click Resume now.
 - **Moveable pinned mode:** Click **Pin** to detach into a floating PiP window you can drag anywhere on screen; click **Unpin** to snap back to the notch.
-- **Zero-config onboarding:** Auto-discovers `nanit-bridge` on this Mac (`127.0.0.1:18492`) or home Wi-Fi (`_nanit-bridge._tcp`), or pairs remotely over Tailscale in one click using `python bridge.py pair` (`nanitmac://connect?…`).
+- **Setup in the notch:** first launch opens a larger island in the notch to find the bridge, confirm the two defaults, and show how it works.
+- **Zero-config discovery:** Auto-discovers `nanit-bridge` on this Mac (`127.0.0.1:18492`) or home Wi-Fi (`_nanit-bridge._tcp`), or pairs remotely over Tailscale in one click using `python bridge.py pair` (`nanitmac://connect?…`).
 - **Automatic updates:** Built with [Sparkle 2](https://sparkle-project.org/) for automatic updates from GitHub Releases.
 
 ## Install

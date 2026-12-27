@@ -71,9 +71,9 @@ final class MonitorStateMachineTests: XCTestCase {
         XCTAssertEqual(sm.presentationMode, .alert(.crying))
         XCTAssertNil(sm.autoUnmuteDeadline)
 
-        // Sustained crying past 2.5s triggers 3s countdown
+        // Sustained crying past 2.5s triggers 5s countdown
         sm.recordAudioSample(loud, at: t0.addingTimeInterval(2.6))
-        XCTAssertEqual(sm.autoUnmuteSecondsRemaining(now: t0.addingTimeInterval(2.6)), 3)
+        XCTAssertEqual(sm.autoUnmuteSecondsRemaining(now: t0.addingTimeInterval(2.6)), 5)
         XCTAssertTrue(sm.isMuted)
 
         // Clicking "Stay muted" cancels countdown and suppresses auto-unmute
@@ -87,12 +87,12 @@ final class MonitorStateMachineTests: XCTestCase {
         XCTAssertNil(sm.autoUnmuteDeadline)
         XCTAssertTrue(sm.isMuted)
 
-        // After suppression expires, sustained crying auto-unmutes after 3s countdown
+        // After suppression expires, sustained crying auto-unmutes after 5s countdown
         let tLater = t0.addingTimeInterval(320.0)
         sm.recordAudioSample(loud, at: tLater)
         sm.recordAudioSample(loud, at: tLater.addingTimeInterval(2.6))
         XCTAssertNotNil(sm.autoUnmuteDeadline)
-        sm.tick(now: tLater.addingTimeInterval(5.7))
+        sm.tick(now: tLater.addingTimeInterval(7.7))
         XCTAssertFalse(sm.isMuted)
     }
 
@@ -205,5 +205,122 @@ final class MonitorStateMachineTests: XCTestCase {
         XCTAssertEqual(raw?.endpoint.token, "tok")
 
         XCTAssertNil(PairingLinkParser.parse("   "))
+    }
+
+    // MARK: - Cry behavior, home Wi-Fi, snooze
+
+    func testStayMutedPreferenceNeverStartsCountdown() {
+        var sm = MonitorStateMachine()
+        sm.setCryBehavior(.stayMuted)
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+
+        let loud = AudioSample(rms: 0.42, bands: [0.6, 0.8, 0.7, 0.5, 0.4])
+        sm.recordAudioSample(loud, at: t0)
+        sm.recordAudioSample(loud, at: t0.addingTimeInterval(3.0))
+        sm.recordSoundAlert(at: t0.addingTimeInterval(3.1))
+        XCTAssertEqual(sm.presentationMode, .alert(.crying))
+        XCTAssertNil(sm.autoUnmuteDeadline)
+        sm.tick(now: t0.addingTimeInterval(10))
+        XCTAssertTrue(sm.isMuted)
+    }
+
+    func testAwayFromHomeKeepsNapsClosedAndHidesOfflineButWatchLiveWorks() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        XCTAssertEqual(sm.presentationMode, .calm)
+
+        sm.setAwayFromHome(true)
+        XCTAssertEqual(sm.presentationMode, .hidden)
+        sm.recordMotion(at: t0)
+        XCTAssertNil(sm.activeAlert)
+
+        sm.markBridgeOffline(retryInSeconds: 5)
+        XCTAssertEqual(sm.presentationMode, .hidden)
+
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        sm.setManualWatch(true)
+        XCTAssertEqual(sm.presentationMode, .calm)
+
+        sm.setManualWatch(false)
+        sm.setAwayFromHome(false)
+        XCTAssertEqual(sm.presentationMode, .calm)
+    }
+
+    func testSnoozeClosesMonitorSilencesAlertsAndResumesWhenTimerEnds() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        sm.recordMotion(at: t0)
+        XCTAssertEqual(sm.presentationMode, .alert(.motion))
+
+        sm.snooze(until: t0.addingTimeInterval(1800))
+        XCTAssertEqual(sm.presentationMode, .hidden)
+        XCTAssertTrue(sm.isSnoozed)
+
+        let loud = AudioSample(rms: 0.42, bands: [0.6, 0.8, 0.7, 0.5, 0.4])
+        sm.recordAudioSample(loud, at: t0.addingTimeInterval(60))
+        sm.recordAudioSample(loud, at: t0.addingTimeInterval(64))
+        XCTAssertNil(sm.activeAlert)
+        XCTAssertNil(sm.autoUnmuteDeadline)
+
+        sm.tick(now: t0.addingTimeInterval(1799))
+        XCTAssertTrue(sm.isSnoozed)
+        sm.tick(now: t0.addingTimeInterval(1800))
+        XCTAssertFalse(sm.isSnoozed)
+        XCTAssertEqual(sm.presentationMode, .calm)
+    }
+
+    func testResumeNowEndsSnoozeImmediately() {
+        var sm = MonitorStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_003_600)
+        sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [makeBaby()]), now: t0)
+        sm.snooze(until: t0.addingTimeInterval(7200))
+        sm.resumeAlerts()
+        XCTAssertEqual(sm.presentationMode, .calm)
+    }
+
+    func testRestOfDayEndsAtNextMidnight() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York")!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 15, minute: 10))!
+        let end = SnoozePreset.restOfDay.endDate(from: now, calendar: cal)
+        XCTAssertEqual(end, cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 0, minute: 0)))
+        XCTAssertEqual(SnoozePreset.oneHour.endDate(from: now, calendar: cal), now.addingTimeInterval(3600))
+    }
+
+    func testHomeNetworkRules() {
+        XCTAssertTrue(HomeNetwork.isHomeLANHost("192.168.1.20"))
+        XCTAssertTrue(HomeNetwork.isHomeLANHost("10.0.0.5"))
+        XCTAssertTrue(HomeNetwork.isHomeLANHost("172.20.1.1"))
+        XCTAssertFalse(HomeNetwork.isHomeLANHost("172.32.1.1"))
+        XCTAssertTrue(HomeNetwork.isHomeLANHost("mac-mini.local"))
+        XCTAssertFalse(HomeNetwork.isHomeLANHost("100.101.102.103"))
+        XCTAssertFalse(HomeNetwork.isHomeLANHost("bridge.example.com"))
+
+        let home = IPv4Subnet("192.168.1.0/24")!
+        XCTAssertEqual(home.description, "192.168.1.0/24")
+        let atHomeAddr = HomeNetwork.parseIPv4("192.168.1.44")!
+        let officeAddr = HomeNetwork.parseIPv4("10.20.0.9")!
+
+        // Loopback bridge: always home.
+        XCTAssertTrue(HomeNetwork.isAtHome(bridgeURL: "http://127.0.0.1:18492", bridgeConnected: false, interfaceAddresses: [officeAddr], homeSubnets: []))
+        // LAN bridge counts only when it answers.
+        XCTAssertTrue(HomeNetwork.isAtHome(bridgeURL: "http://192.168.1.10:18492", bridgeConnected: true, interfaceAddresses: [], homeSubnets: []))
+        XCTAssertFalse(HomeNetwork.isAtHome(bridgeURL: "http://192.168.1.10:18492", bridgeConnected: false, interfaceAddresses: [officeAddr], homeSubnets: [home]))
+        // Tailscale bridge: decided by saved subnet.
+        XCTAssertTrue(HomeNetwork.isAtHome(bridgeURL: "http://100.90.1.2:18492", bridgeConnected: true, interfaceAddresses: [atHomeAddr], homeSubnets: [home]))
+        XCTAssertFalse(HomeNetwork.isAtHome(bridgeURL: "http://100.90.1.2:18492", bridgeConnected: true, interfaceAddresses: [officeAddr], homeSubnets: [home]))
+    }
+
+    func testPreferencesDefaultToAutoUnmuteAndHomeWiFi() {
+        let store = UserDefaults(suiteName: "prefs-test-\(UUID().uuidString)")!
+        XCTAssertEqual(MonitorPreferences.load(from: store), MonitorPreferences(cryBehavior: .autoUnmute, onlyOnHomeWiFi: true))
+        var p = MonitorPreferences.load(from: store)
+        p.cryBehavior = .stayMuted
+        p.homeSubnets = ["192.168.1.0/24"]
+        p.save(to: store)
+        XCTAssertEqual(MonitorPreferences.load(from: store), p)
     }
 }
