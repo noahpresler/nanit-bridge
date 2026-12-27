@@ -1353,6 +1353,7 @@ class StreamerTests(unittest.TestCase):
             self.assertEqual(len(backend.stop_calls), 1)
             self.assertEqual(backend.stop_calls[0]["rtmps_url"], f"rtmp://192.168.1.50:41936/live/{BABY.uid}")
             self.assertTrue(any("(cold, cloud)" in line for line in logs))
+            self.assertTrue(any("the camera never connected to 192.168.1.50:41936" in line for line in logs))
 
             # Tear down session 1
             current_sessions.clear()

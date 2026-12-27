@@ -368,6 +368,7 @@ class Nanit:
     """
 
     def __init__(self, session_file: Path | None = None, rest=None):
+        self.last_stream_error: str | None = None
         self.session_file = session_file  # None: the default place (a file, or Blob on Vercel)
         self._rest_override = rest
         self._http = None
@@ -852,8 +853,11 @@ class Nanit:
                 cam.async_start_streaming(rtmps_url=url, reconnect_on_failure=reconnect_on_failure),
                 20,
             )
+            self.last_stream_error = None
             return url, status
-        except Exception:
+        except Exception as exc:
+            # Kept so callers can say why a stream didn't start (logs only; never sent anywhere).
+            self.last_stream_error = f"{type(exc).__name__}: {exc}"[:200]
             return None, None
 
     async def stop_stream(self, baby: Baby, rtmps_url: str | None = None) -> None:
