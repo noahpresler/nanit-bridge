@@ -1,18 +1,20 @@
 ---
 name: nanit-setup
-description: Walk someone step-by-step through setting up nanit-bridge (sleeps, room readings, and live camera in Miara) and installing or pairing the Miara Mac notch nap monitor (NanitMac) on the same Mac, another Mac on home Wi-Fi, or a remote Mac over Tailscale. Use when someone asks to set up Nanit with Miara, install the Nanit Mac notch viewer, pair a second MacBook, or troubleshoot bridge/WebRTC connectivity.
+description: A plain step-by-step guide for setting up nanit-bridge (live camera and nap status on a Mac, with optional logging of sleeps and room readings to Miara) and installing or pairing the Miara nap monitor Mac app (NanitMac) on the same Mac, another Mac on home Wi-Fi, or a remote Mac over Tailscale. Use when someone asks to set up Nanit, install the Nanit Mac notch viewer, pair a second MacBook, or troubleshoot bridge or video connectivity. Written to be followed by any coding agent (Claude Code, Codex, Antigravity, Cursor) or read by a person.
 ---
 
 # Guided setup for nanit-bridge and the Mac nap monitor
 
-You are helping a parent connect their Nanit camera to Miara and set up **Miara nap monitor (`NanitMac`)** in their MacBook notch or menu bar. Keep it calm, plain, and one step at a time.
+This guide helps a parent connect their Nanit camera to a Mac and set up **Miara nap monitor (`NanitMac`)** in the MacBook notch or menu bar. If you are an AI coding agent (Claude Code, Codex, Antigravity, Cursor or similar), follow the steps in order, run shell commands yourself where you can, and hand the person only the steps that need their own terminal or browser. Keep it calm, plain, and one step at a time. If you are a person, run the same commands yourself.
+
+**Connecting Miara is optional, but worth suggesting.** Without it the bridge still shows the live camera, room readings and nap status in the Mac app. With it, sleeps and room readings are also logged in Miara, and Miara can ask for the live view. Ask the person once, plainly, whether they want to connect Miara. Do not connect it without a yes, and do not push if they say no.
 
 Repo: https://github.com/noahpresler/nanit-bridge  
 Latest Mac app download: https://github.com/noahpresler/nanit-bridge/releases/latest
 
 ## Rules. Never break these.
 
-1. **Never ask for passwords, 2FA codes, or tokens in chat.** Let the person run `./install.sh` (or `bridge.py setup`) in their own terminal so Nanit credentials stay in `~/.config/nanit-bridge/session.json` (mode `600`) and Miara tokens stay in `.env` (mode `600`).
+1. **Never ask for passwords, 2FA codes, or tokens in chat, and never type them for the person.** Let the person run `./install.sh` (or `bridge.py setup`) in their own terminal, or use the Mac app's own setup screens, so Nanit credentials stay in `~/.config/nanit-bridge/session.json` (mode `600`) and Miara tokens stay in `.env` (mode `600`). The Nanit password itself is never saved anywhere.
 2. **Never print or commit secrets.** Never dump `.env`, `session.json`, `MIARA_TOKEN`, or `NANIT_LOCAL_TOKEN` into logs, commits, or shared output.
 3. **Never interpret vitals.** Breathing rate (BPM), temperature, and humidity are records only. Do not label them normal, high, low, or concerning.
 4. **Check before changing.** Inspect what is already installed and running before cloning, overwriting `.env`, or restarting services.
@@ -42,11 +44,15 @@ curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18492/local/status 2>/
    git clone https://github.com/noahpresler/nanit-bridge.git
    cd nanit-bridge
    ```
-2. Have the person run `./install.sh` in **their own terminal** (never ask them to type their Nanit password or code into chat):
+2. Ask whether they want to log to Miara (see the note at the top), then have the person run `./install.sh` in **their own terminal** (never ask them to type their Nanit password or code into chat):
    ```sh
    ./install.sh
    ```
-   `./install.sh` handles Python 3.10+, installs `requirements.txt` and `requirements-video.txt` (`aiortc`, `av`), signs into Nanit, opens Miara in the browser to approve the connection (including live monitor video), matches the baby to the Miara child, previews the last 2 days, optionally imports older sleep history, and installs the `local.nanit-bridge` macOS LaunchAgent (`KeepAlive`).
+   `./install.sh` handles Python 3.10+, installs `requirements.txt` and `requirements-video.txt` (`aiortc`, `av`), and signs into Nanit. It then asks whether to also log to Miara.
+   - **Yes:** it opens Miara in the browser to approve the connection (including live monitor video), matches the baby to the Miara child, previews the last 2 days, and optionally imports older sleep history.
+   - **No:** it skips all of that. The bridge runs monitor-only: it prints `Monitor only: not logging to Miara.` once and everything local keeps working. Running `./install.sh` again later adds Miara.
+
+   Either way it finishes by installing the `local.nanit-bridge` macOS LaunchAgent (`KeepAlive`) if they agree.
 3. Verify the bridge is running and serving the local API:
    ```sh
    .venv/bin/python bridge.py status

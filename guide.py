@@ -520,6 +520,12 @@ def run(io: IO | None = None, env_file: Path | None = None, state_path: Path | N
            "About three minutes. Nothing goes to Miara until you say yes.")
     try:
         babies = sign_in_to_nanit(io)
+        if not os.environ.get("MIARA_TOKEN") and not io.yes(
+                "\n  Also log sleeps and room readings to Miara? It's optional, and you can add it later by running this again."):
+            io.out("  OK. Monitor only: the live view and local app work, nothing goes to Miara.")
+            keep_running(io)
+            io.out("\nAll set. To check on it: .venv/bin/python bridge.py status")
+            return 0
         token, kids = connect_miara(io, env_file)
         children = choose_children(io, babies, kids, env_file)
         if check_and_send(io, token, children, state_path, env_file=env_file):

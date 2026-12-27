@@ -797,6 +797,9 @@ WRITE_KINDS = {"sleep", "bottle", "nursing", "diaper", "pump"}
 CORE_METRICS = {"breathing_rate", "heart_rate", "humidity", "room_temp_c", "sleep_stage", "sound_db", "spo2"}
 METRIC_RE = re.compile(r"^([a-z][a-z0-9_]{0,31}|x\.[a-z][a-z0-9_]{0,31}\.[a-z][a-z0-9_]{0,31})$")
 CHOICE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+MONITOR_ONLY_NOTICE = "Monitor only: not logging to Miara. Run bridge.py setup to connect it."
+MONITOR_ONLY_CHILD = "monitor-only"  # stand-in so sleep state is tracked; never sent anywhere
+
 STATUSES = ["saved", "updated", "unchanged", "suggested", "skipped", "rejected"]
 
 
@@ -1155,8 +1158,12 @@ async def sync_once(n, client: Client | None, state: dict, children: dict, now: 
             print(f"  not read: {count} Nanit {label}. Run probe and open an issue with its output.")
         print("Dry run: nothing was sent.")
         return None
-    summary = await asyncio.to_thread(send, client, None, entries, readings, state, iso(now))
-    if summary["sent"] or problems or not quiet:
+    if client is None:  # monitor-only: state is tracked above, nothing goes to Miara
+        summary = {"sent": 0, "entries": {s: 0 for s in STATUSES}, "overlap_skipped": 0, "reasons": [],
+                   "readings_saved": 0, "readings_received": 0, "declared": [], "replayed": 0}
+    else:
+        summary = await asyncio.to_thread(send, client, None, entries, readings, state, iso(now))
+    if client is not None and (summary["sent"] or problems or not quiet):
         prefix = f"{stamp()} " if quiet else ""
         if summary["sent"]:
             print_summary(summary, problems, out=lambda s: print(prefix + s))
@@ -1329,7 +1336,7 @@ async def handle_wake(
     return True
 
 
-async def watch(n, client: Client, state: dict, state_path: Path, children: dict,
+async def watch(n, client: Client | None, state: dict, state_path: Path, children: dict,
                 monitor: streamer.MonitorStreamer | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # a line at a time, so launchd's log keeps up
         if hasattr(stream, "reconfigure"):
@@ -1426,7 +1433,11 @@ async def watch(n, client: Client, state: dict, state_path: Path, children: dict
                 wait = 25.0
             else:
                 wait = max(1.0, next_sync_at - time.monotonic())
-            why = await wait_for_next(client, wait, state)
+            if client is None:  # monitor-only: no Miara to long-poll, just sleep until the next check
+                await asyncio.sleep(wait)
+                why = "timeout"
+            else:
+                why = await wait_for_next(client, wait, state)
             if why == "timeout":
                 if time.monotonic() >= next_sync_at - 1.5:
                     _trigger_sync()
@@ -1661,7 +1672,8 @@ def pair_mac(env_path: Path = ENV_FILE) -> int:
 def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, nanit_rest=None) -> int:
     ap = argparse.ArgumentParser(description="Send a Nanit camera's sleeps and room readings to Miara.")
     ap.add_argument("command", nargs="?", default="sync",
-                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop", "pair"])
+                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop", "pair", "app-setup"])
+    ap.add_argument("step", nargs="?", help="for app-setup: nanit-sign-in, nanit-code, miara-link, start or status")
     ap.add_argument("--sandbox", action="store_true", help="made-up Nanit data into Miara's public sandbox family")
     ap.add_argument("--dry-run", action="store_true", help="read Nanit and print what would be sent; send nothing")
     ap.add_argument("--child", help="Miara child id for every Nanit baby (or set MIARA_CHILDREN)")
@@ -1684,6 +1696,13 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
             print("Error: --days must be at least 1.", file=sys.stderr)
             return 1
 
+    if args.command == "app-setup":
+        import app_setup
+        if args.step not in app_setup.STEPS:
+            app_setup.error(f"Unknown step. Use one of: {', '.join(app_setup.STEPS)}.")
+            return 0
+        return app_setup.run(args.step)
+
     if args.command == "pair":
         return pair_mac()
 
@@ -1705,11 +1724,14 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
         async with nanit.Nanit(rest=rest) as n:
             if args.command == "probe":
                 return await probe(n)
-            if not token and not args.dry_run:
+            monitor_only = args.command == "watch" and not token and not args.dry_run and not args.sandbox
+            if monitor_only:
+                print(MONITOR_ONLY_NOTICE)
+            elif not token and not args.dry_run:
                 raise BridgeError("No Miara token. Make one in the app (Profile → Siri, assistants and connections → "
                                   "New connection), then put MIARA_TOKEN=... in .env. To try it without one, run with --sandbox.")
             client = Client(base, token, http=http, sleep=sleep) if token and not args.dry_run else None
-            children = resolve_children(client, args.sandbox, args.child)
+            children = {"*": MONITOR_ONLY_CHILD} if monitor_only else resolve_children(client, args.sandbox, args.child)
             state = load_state(state_path)
             if args.command == "import":
                 if not args.dry_run and not children:
