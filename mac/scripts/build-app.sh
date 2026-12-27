@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/build/Nanit Notch.app"
 CONTENTS="$APP_DIR/Contents"
 
-VERSION="${VERSION:-1.6.2}"
+VERSION="${VERSION:-1.6.3}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 MAKE_DMG="${MAKE_DMG:-0}"

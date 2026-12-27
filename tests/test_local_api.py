@@ -189,6 +189,27 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.status, 200)
                 self.assertEqual(self.refreshed, 1)
 
+    async def test_sleep_ended_in_miara_is_not_a_nap(self):
+        # Nanit still has the sleep open, but someone ended it in Miara: the notch stops the nap.
+        self.state["kept"] = {"nanit:b1:1": {
+            "fields": ["started_at", "ended_at"],
+            "started_at": "2026-12-26T15:40:00Z", "ended_at": "2026-12-26T16:20:00Z"}}
+        self.monitor.set_sleeping_babies(set())  # the bridge's sync reads the same rule (sleeping_baby_uids)
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{self.base}/local/status") as r:
+                b = (await r.json())["babies"][0]
+        self.assertFalse(b["asleep"])
+        self.assertIsNone(b["sleep_started_at"])
+        self.assertIsNone(b["sleep_source"])
+
+    async def test_sleep_with_only_start_changed_in_miara_stays_a_nap(self):
+        self.state["kept"] = {"nanit:b1:1": {
+            "fields": ["started_at"], "started_at": "2026-12-26T15:40:00Z", "ended_at": None}}
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"{self.base}/local/status") as r:
+                b = (await r.json())["babies"][0]
+        self.assertTrue(b["asleep"])
+
     async def test_local_webrtc_survives_reconcile_and_closes_cleanly(self):
         offer = "v=0\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n"
         async with aiohttp.ClientSession() as http:

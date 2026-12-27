@@ -428,6 +428,12 @@ def _iso_minute(now: datetime) -> str:
     return now.astimezone(timezone.utc).replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _ended_in_miara(state: dict, source_event_id: str | None) -> bool:
+    """Someone ended this sleep in Miara (the bridge keeps their end; same rule as bridge.ended_in_miara)."""
+    kept = (state.get("kept") or {}).get(source_event_id) if source_event_id else None
+    return bool(kept) and "ended_at" in (kept.get("fields") or [])
+
+
 def _iso(now: datetime) -> str:
     return now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -2246,6 +2252,8 @@ class MonitorStreamer:
             open_entry = open_map.get(baby.uid)
             miara_started = miara_open.get(child_id) if child_id else None
             nanit_started = open_entry.get("start") if isinstance(open_entry, dict) else None
+            if nanit_started and _ended_in_miara(st, open_entry.get("key")):
+                nanit_started = None  # someone ended it in Miara; Nanit can keep it open for a long while
             sleep_started = miara_started or nanit_started
             asleep = bool(sleep_started) or (baby.uid in self._sleeping_babies)
             settling = bool(settling_map.get(baby.uid)) and not asleep
