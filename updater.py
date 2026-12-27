@@ -357,8 +357,6 @@ def apply(folder: Path, source: Path | None = None, fetcher=None, emit=None, run
 
 
 def _apply(folder, source, fetcher, emit, run_preflight, install) -> dict:
-    if bootguard.pending(folder):
-        raise UpdateError("The last update is still being checked. Try again in a few minutes.")
     kind = kind_of(folder)
     cur = installed_version(folder)
     tmp = Path(tempfile.mkdtemp(prefix="staging-", dir=_update_dir(folder)))
@@ -380,6 +378,8 @@ def _apply(folder, source, fetcher, emit, run_preflight, install) -> dict:
         if parse_version(new) <= parse_version(cur):
             return _result("current", folder, new)
 
+        if bootguard.pending(folder):
+            raise UpdateError("The last update is still being checked. Try again in a few minutes.")
         prev_commit = None
         if source is None:
             src = tmp / "new"
