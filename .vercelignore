@@ -6,3 +6,5 @@ README.md
 .env*
 requirements-video.txt
 mac/
+.claude-plugin/
+skills/

@@ -1,0 +1,12 @@
+{
+  "name": "nanit-bridge",
+  "version": "1.1.0",
+  "description": "Guided setup for connecting a Nanit baby monitor to Miara and installing the Mac notch nap monitor (NanitMac) locally, on home Wi-Fi, or remotely over Tailscale.",
+  "author": {
+    "name": "Miara",
+    "url": "https://getmiara.com/developers"
+  },
+  "homepage": "https://github.com/noahpresler/nanit-bridge",
+  "repository": "https://github.com/noahpresler/nanit-bridge",
+  "license": "MIT"
+}
