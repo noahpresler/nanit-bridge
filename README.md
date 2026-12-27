@@ -58,7 +58,20 @@ You'll need about 15 minutes, once. Everything happens in a web browser.
 
 **Where things are kept.** The Nanit sign-in and the Miara connection live in the private Blob store in your own Vercel account, and nowhere else. Your Nanit password is never saved. The password you chose in step 5 is the only thing standing between the setup page and anyone who finds its address, so make it a good one.
 
-**To update it** when the bridge changes: the clone Vercel makes in your GitHub is a copy, not a fork, so GitHub's "Sync fork" button isn't there. The simple way is to start over: delete the project (below), click the Deploy button again, and redo step 7, which takes a few minutes. If you're comfortable with a terminal, in a clone of your copy run `git pull https://github.com/noahpresler/nanit-bridge.git main`, then `git push`, and Vercel redeploys on its own.
+**To update it:** a copy made after this was added updates itself. Once a day a GitHub Action in your copy checks for a new signed release, adds it as one commit to your repository, and Vercel redeploys on its own. Nothing about your sign-ins or settings changes, because those live in Vercel, not in the files. The Action checks the release's signature before it uses anything from it, and never installs an older version. To see what it did, open **Actions** in your repository, then **Update from nanit-bridge**. To turn it off, add a repository variable named `NANIT_AUTO_UPDATE` set to `0` (**Settings**, **Secrets and variables**, **Actions**, **Variables**).
+
+If you changed one of the files yourself and a new release changes it too, the Action doesn't overwrite it. It opens one issue in your repository naming the files, and waits. To take the release's version anyway, open **Actions**, **Update from nanit-bridge**, **Run workflow**, tick **Replace changed files**, and run it. It can't change the files in `.github/workflows` (GitHub doesn't let it), so a change to the Action itself needs the manual step below.
+
+**Update a copy made before this existed.** Your copy doesn't have the Action yet, so do this once, in a terminal. Clone your copy, then run these inside it. They unpack the newest source over your files and keep your history:
+
+```sh
+curl -L https://github.com/noahpresler/nanit-bridge/archive/refs/heads/main.tar.gz | tar -xz --strip-components=1
+git add -A && git commit -m "Update nanit-bridge" && git push
+```
+
+Vercel redeploys on its own. If you changed any file on purpose, look at `git diff` before the commit and keep your side. If you'd rather not use a terminal, delete the project (below), click the Deploy button again, and redo step 7. Both ways get the Action. The first time the Action runs it has no record of what your copy looked like before, so if any file differs from the release it stops and opens the issue above rather than guess.
+
+**Check one thing once.** Vercel's free plan only deploys a private repository's commit when you are the commit's author, so the Action authors its commits as your GitHub account. After the first automatic update, open **Deployments** in your Vercel project and check that a new one started. If none did, update by hand as above and [open an issue](https://github.com/noahpresler/nanit-bridge/issues).
 
 **To stop it:** in Vercel, open the project, then **Settings**, scroll to the bottom, and **Delete Project**. Or on the setup page, click **Disconnect**, which deletes the saved sign-ins and stops the checks. Then, in Miara, open the connection and tap **Undo everything it added** if you want the sleeps it added gone, and turn the connection off. To delete the Blob store too: Vercel, then **Storage**, open it, and delete it.
 
