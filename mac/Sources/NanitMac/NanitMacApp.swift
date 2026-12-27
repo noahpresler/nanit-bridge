@@ -13,6 +13,10 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
+        if ProcessInfo.processInfo.environment["NANITMAC_DISCOVERY_TEST"] == "1" {
+            Task { _ = await PreviewRenderer.runDiscoveryTestIfRequested(); NSApp.terminate(nil) }
+            return
+        }
         if PreviewRenderer.runIfRequested() {
             NSApp.terminate(nil)
             return

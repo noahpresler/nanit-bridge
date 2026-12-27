@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: true
-        default: "1.2.0"
+        default: "1.2.1"
 
 permissions:
   contents: write
@@ -158,6 +158,7 @@ jobs:
 
           - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in nanit-bridge
           - Setup opens as a larger island in the notch: find the bridge, confirm When baby cries (Unmute after 5s / Stay muted) and Only on home Wi-Fi, then a short tour
+          - Setup finds the bridge on this Mac, home Wi-Fi or Tailscale
           - Only on home Wi-Fi: away from home, naps stay closed and offline errors stay hidden; ⌥⌘N still opens the monitor
           - Pause alerts for 30 min, 1 hour, 2 hours or the rest of the day from the menu bar, with Resume now
           - Grows smoothly on motion or crying with a 5-second auto-unmute countdown and one-click Stay muted

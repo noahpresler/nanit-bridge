@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NanitMacCore
 import SwiftUI
 
@@ -33,11 +34,16 @@ final class SetupIslandModel: ObservableObject {
     @Published var isConnecting = false
     @Published var snapshot: NSImage?
     @Published var selectedBridgeID: String?
+    /// Set when a bridge answered but wants its token, e.g. "Mac mini" over Tailscale.
+    @Published var tokenHost: String?
+    /// The bridge waiting for its token; its other addresses are kept when the token is added.
+    private var tokenBridge: DiscoveredBridge?
 
     let discovery: BridgeDiscovery
     let showsTour: Bool
     var onFinish: (SetupResult) -> Void = { _ in }
     var onClose: () -> Void = {}
+    private var cancellables: Set<AnyCancellable> = []
 
     init(discovery: BridgeDiscovery, preferences: MonitorPreferences, showsTour: Bool) {
         self.discovery = discovery
@@ -45,6 +51,30 @@ final class SetupIslandModel: ObservableObject {
         self.onlyOnHomeWiFi = preferences.onlyOnHomeWiFi
         self.startAtLogin = showsTour ? true : LoginItemController.isEnabled
         self.showsTour = showsTour
+
+        // The view observes this model, not the discovery object, so discovery's progress
+        // is forwarded here; otherwise the island never leaves "Looking for your bridge".
+        discovery.$isScanning
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scanFinished() }
+            .store(in: &cancellables)
+        discovery.$bridges
+            .receive(on: RunLoop.main)
+            .sink { [weak self] found in
+                if let first = found.first(where: { !$0.requiresToken }) { self?.bridgeAppeared(first) }
+            }
+            .store(in: &cancellables)
+        discovery.$localNetworkBlocked
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] blocked in
+                guard let self, blocked, case .finding = self.step, self.discovery.bridges.isEmpty else { return }
+                self.step = .localNetworkBlocked
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: Finding
@@ -62,12 +92,7 @@ final class SetupIslandModel: ObservableObject {
             step = discovery.localNetworkBlocked ? .localNetworkBlocked : .connect(error: nil, needsToken: false)
         } else if found.count == 1 {
             let one = found[0]
-            if one.requiresToken {
-                address = one.endpoint.baseURLString
-                step = .connect(error: "This bridge needs its token. Run bridge.py pair on \(one.hostName).", needsToken: true)
-            } else {
-                choose(one)
-            }
+            choose(one)
         } else {
             selectedBridgeID = found.first?.id
             step = .picker(found)
@@ -83,7 +108,10 @@ final class SetupIslandModel: ObservableObject {
     func choose(_ bridge: DiscoveredBridge) {
         if bridge.requiresToken {
             address = bridge.endpoint.baseURLString
-            step = .connect(error: "This bridge needs its token. Run bridge.py pair on \(bridge.hostName).", needsToken: true)
+            token = ""
+            tokenHost = bridge.hostName
+            tokenBridge = bridge
+            step = .connect(error: nil, needsToken: true)
             return
         }
         onHomeWiFiNow = Self.isHomeLAN(bridge)
@@ -93,6 +121,8 @@ final class SetupIslandModel: ObservableObject {
 
     func enterAddressInstead() {
         discovery.stopScan()
+        tokenHost = nil
+        tokenBridge = nil
         step = .connect(error: nil, needsToken: false)
     }
 
@@ -102,6 +132,19 @@ final class SetupIslandModel: ObservableObject {
         let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = PairingLinkParser.parse(address, fallbackToken: tok.isEmpty ? nil : tok) else {
             step = .connect(error: "Paste a bridge address or a nanitmac:// link.", needsToken: isTokenStep)
+            return
+        }
+        if !parsed.isDeepLink, let pending = tokenBridge,
+           parsed.endpoint.baseURLString == pending.endpoint.baseURLString {
+            probe(ParsedPairingLink(
+                endpoint: BridgeEndpointConfig(
+                    baseURLString: pending.endpoint.baseURLString,
+                    fallbackURLStrings: pending.endpoint.fallbackURLStrings,
+                    token: parsed.endpoint.token
+                ),
+                displayName: pending.hostName,
+                isDeepLink: false
+            ))
             return
         }
         probe(parsed)
@@ -225,17 +268,6 @@ struct SetupIslandView: View {
         .animation(.spring(response: 0.38, dampingFraction: 0.9), value: stepIdentity)
         .environment(\.colorScheme, .dark)
         .onExitCommand { model.onClose() }
-        .onChange(of: model.discovery.isScanning) { _, scanning in
-            if !scanning { model.scanFinished() }
-        }
-        .onChange(of: model.discovery.bridges) { _, found in
-            if let first = found.first { model.bridgeAppeared(first) }
-        }
-        .onChange(of: model.discovery.localNetworkBlocked) { _, blocked in
-            if blocked, case .finding = model.step, model.discovery.bridges.isEmpty {
-                model.step = .localNetworkBlocked
-            }
-        }
     }
 
     private var stepIdentity: String {
@@ -316,7 +348,7 @@ struct SetupIslandView: View {
                     .font(MiaraFonts.serif(20))
                     .foregroundStyle(MiaraPalette.charcoalInk)
             }
-            Text("Checking this Mac and home Wi-Fi.")
+            Text("Checking this Mac, home Wi-Fi and Tailscale.")
                 .font(MiaraFonts.sans(12.5))
                 .foregroundStyle(MiaraPalette.charcoalInkMuted)
                 .padding(.top, 6)
@@ -352,8 +384,8 @@ struct SetupIslandView: View {
                 .foregroundStyle(MiaraPalette.charcoalInk)
             Text(
                 needsToken
-                    ? "Run bridge.py pair on the bridge computer, then paste the link it prints."
-                    : "No bridge on this Mac or home Wi-Fi. Paste the link from bridge.py pair, or a Tailscale address."
+                    ? "Found on \(model.tokenHost ?? "your bridge computer"). Run bridge.py pair there, then paste the link it prints, or just its token."
+                    : "No bridge on this Mac, home Wi-Fi or Tailscale. Paste the link from bridge.py pair, or the bridge’s address."
             )
             .font(MiaraFonts.sans(12.5))
             .foregroundStyle(MiaraPalette.charcoalInkMuted)

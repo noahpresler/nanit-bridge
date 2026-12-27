@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/build/NanitMac.app"
 CONTENTS="$APP_DIR/Contents"
 
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-1.2.1}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 MAKE_DMG="${MAKE_DMG:-0}"
