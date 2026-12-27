@@ -278,6 +278,22 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await pc.close()
 
+    async def test_pairing_link_and_host_name_in_status(self):
+        link = local_api.build_pairing_link(
+            primary_url="https://mac-mini.tailnet.ts.net:8443/",
+            token="tok_123",
+            fallbacks=["http://192.168.1.10:18492/", "https://mac-mini.tailnet.ts.net:8443"],
+            name="Mac mini",
+        )
+        self.assertTrue(link.startswith("nanitmac://connect?"))
+        self.assertIn("url=https%3A%2F%2Fmac-mini.tailnet.ts.net%3A8443", link)
+        self.assertIn("token=tok_123", link)
+        self.assertIn("fallbacks=http%3A%2F%2F192.168.1.10%3A18492", link)
+        self.assertIn("name=Mac%20mini", link)
+
+        snap = self.server._status_payload()
+        self.assertTrue(bool(snap.get("host_name")))
+
 
 if __name__ == "__main__":
     unittest.main()

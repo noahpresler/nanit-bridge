@@ -1622,10 +1622,46 @@ async def import_history_async(
     return summary
 
 
+def pair_mac(env_path: Path = ENV_FILE) -> int:
+    """Configure remote Mac access (host + token) and print a one-click nanitmac:// pairing link."""
+    import secrets as _secrets
+
+    port = local_api.configured_local_port() or local_api.DEFAULT_LOCAL_PORT
+    token = local_api.configured_local_token()
+    host = local_api.configured_local_host()
+    changed = False
+    if not token:
+        token = _secrets.token_urlsafe(24)
+        write_env_value("NANIT_LOCAL_TOKEN", token, env_path)
+        changed = True
+    if host in ("127.0.0.1", "localhost", "::1"):
+        write_env_value("NANIT_LOCAL_HOST", "0.0.0.0", env_path)
+        changed = True
+
+    serve_url, ts_url = local_api.detect_tailscale_endpoints(port)
+    lan_url = local_api.detect_lan_url(port)
+    candidates = [u for u in (serve_url, ts_url, lan_url) if u]
+    if not candidates:
+        candidates = [f"http://127.0.0.1:{port}"]
+    primary, fallbacks = candidates[0], candidates[1:]
+    name = local_api.local_host_display_name()
+    link = local_api.build_pairing_link(primary_url=primary, token=token, fallbacks=fallbacks, name=name)
+
+    print("Open or paste this pairing link in Miara nap monitor on your other Mac:\n")
+    print(f"  {link}\n")
+    print(f"Bridge address: {primary}")
+    if fallbacks:
+        print(f"Fallbacks:      {', '.join(fallbacks)}")
+    if changed:
+        print("\nSaved NANIT_LOCAL_HOST and NANIT_LOCAL_TOKEN to .env.")
+        print("Restart nanit-bridge so the new pairing token takes effect.")
+    return 0
+
+
 def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, nanit_rest=None) -> int:
     ap = argparse.ArgumentParser(description="Send a Nanit camera's sleeps and room readings to Miara.")
     ap.add_argument("command", nargs="?", default="sync",
-                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop"])
+                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop", "pair"])
     ap.add_argument("--sandbox", action="store_true", help="made-up Nanit data into Miara's public sandbox family")
     ap.add_argument("--dry-run", action="store_true", help="read Nanit and print what would be sent; send nothing")
     ap.add_argument("--child", help="Miara child id for every Nanit baby (or set MIARA_CHILDREN)")
@@ -1647,6 +1683,9 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
         if args.days is not None and args.days < 1:
             print("Error: --days must be at least 1.", file=sys.stderr)
             return 1
+
+    if args.command == "pair":
+        return pair_mac()
 
     if args.command in ("setup", "status", "stop"):
         import guide

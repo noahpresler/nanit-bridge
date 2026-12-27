@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #121614;
+  }
+  #video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    background: #121614;
+  }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<script>
+(() => {
+  const video = document.getElementById('video');
+  let pc = null;
+  let sessionId = null;
+  let bridgeBase = 'http://127.0.0.1:18492';
+  let authToken = '';
+  let currentBabyUID = null;
+  let muted = true;
+  let volume = 0.65;
+
+  let audioCtx = null;
+  let analyser = null;
+  let gainNode = null;
+  let audioTimer = null;
+  let motionTimer = null;
+  let prevLuma = null;
+  let reconnectTimer = null;
+  let stopped = true;
+
+  const motionCanvas = document.createElement('canvas');
+  motionCanvas.width = 32;
+  motionCanvas.height = 18;
+  const motionCtx = motionCanvas.getContext('2d', { willReadFrequently: true });
+
+  function post(type, payload) {
+    try {
+      window.webkit?.messageHandlers?.monitor?.postMessage({ type, ...(payload || {}) });
+    } catch (_) {}
+  }
+
+  function applyAudioState() {
+    if (gainNode && audioCtx) {
+      const target = muted ? 0.0 : volume;
+      gainNode.gain.setTargetAtTime(target, audioCtx.currentTime, 0.03);
+      video.muted = true; // Web Audio owns playback so AnalyserNode always receives full-scale audio
+    } else {
+      video.muted = muted;
+      video.volume = volume;
+    }
+  }
+
+  function startAudioAnalysis(stream) {
+    stopAudioAnalysis();
+    const audioTracks = stream.getAudioTracks();
+    if (!audioTracks || audioTracks.length === 0) return;
+
+    try {
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AudioContextCtor();
+      const source = audioCtx.createMediaStreamSource(new MediaStream(audioTracks));
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.55;
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = muted ? 0.0 : volume;
+
+      source.connect(analyser);
+      analyser.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+      video.muted = true;
+
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+
+      const timeData = new Float32Array(analyser.fftSize);
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+
+      audioTimer = setInterval(() => {
+        if (!analyser) return;
+        analyser.getFloatTimeDomainData(timeData);
+        let sum = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          sum += timeData[i] * timeData[i];
+        }
+        const rms = Math.min(1, Math.sqrt(sum / timeData.length) * 3.2);
+
+        analyser.getByteFrequencyData(freqData);
+        const bands = [];
+        const bucketCount = 5;
+        const step = Math.max(1, Math.floor((freqData.length * 0.55) / bucketCount));
+        for (let b = 0; b < bucketCount; b++) {
+          let acc = 0;
+          for (let j = 0; j < step; j++) {
+            acc += freqData[b * step + j] || 0;
+          }
+          bands.push(Math.min(1, (acc / (step * 255)) * 1.45));
+        }
+        post('audio', { rms, bands });
+      }, 65);
+    } catch (err) {
+      // Fallback to direct video element playback if Web Audio is unavailable.
+      video.muted = muted;
+      video.volume = volume;
+    }
+  }
+
+  function stopAudioAnalysis() {
+    if (audioTimer) {
+      clearInterval(audioTimer);
+      audioTimer = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch (_) {}
+      audioCtx = null;
+      analyser = null;
+      gainNode = null;
+    }
+  }
+
+  function startMotionAnalysis() {
+    stopMotionAnalysis();
+    prevLuma = null;
+    motionTimer = setInterval(() => {
+      if (video.readyState < 2 || video.videoWidth === 0) return;
+      try {
+        motionCtx.drawImage(video, 0, 0, motionCanvas.width, motionCanvas.height);
+        const pixels = motionCtx.getImageData(0, 0, motionCanvas.width, motionCanvas.height).data;
+        const count = motionCanvas.width * motionCanvas.height;
+        const luma = new Uint8Array(count);
+        for (let i = 0, p = 0; i < count; i++, p += 4) {
+          luma[i] = (pixels[p] * 77 + pixels[p + 1] * 150 + pixels[p + 2] * 29) >> 8;
+        }
+        if (prevLuma) {
+          let changed = 0;
+          for (let i = 0; i < count; i++) {
+            if (Math.abs(luma[i] - prevLuma[i]) > 14) changed++;
+          }
+          const score = changed / count;
+          if (score > 0.01) {
+            post('motion', { score });
+          }
+        }
+        prevLuma = luma;
+      } catch (_) {}
+    }, 500);
+  }
+
+  function stopMotionAnalysis() {
+    if (motionTimer) {
+      clearInterval(motionTimer);
+      motionTimer = null;
+    }
+    prevLuma = null;
+  }
+
+  function authHeaders(extra) {
+    const h = { ...(extra || {}) };
+    if (authToken) h['Authorization'] = `Bearer ${authToken}`;
+    return h;
+  }
+
+  async function teardown(notifyBridge = true) {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    stopAudioAnalysis();
+    stopMotionAnalysis();
+    const oldSid = sessionId;
+    sessionId = null;
+    if (pc) {
+      try { pc.onconnectionstatechange = null; pc.ontrack = null; pc.close(); } catch (_) {}
+      pc = null;
+    }
+    video.srcObject = null;
+    if (notifyBridge && oldSid) {
+      fetch(`${bridgeBase}/local/webrtc/${encodeURIComponent(oldSid)}`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      }).catch(() => {});
+    }
+  }
+
+  async function connect(baseUrl, babyUID, token) {
+    stopped = false;
+    bridgeBase = baseUrl || bridgeBase;
+    authToken = token || '';
+    currentBabyUID = babyUID;
+    await teardown(true);
+    post('state', { state: 'connecting' });
+
+    try {
+      const peer = new RTCPeerConnection({ iceServers: [] });
+      pc = peer;
+      const remoteStream = new MediaStream();
+      video.srcObject = remoteStream;
+
+      peer.addTransceiver('video', { direction: 'recvonly' });
+      peer.addTransceiver('audio', { direction: 'recvonly' });
+
+      peer.ontrack = (ev) => {
+        if (ev.streams && ev.streams[0]) {
+          ev.streams[0].getTracks().forEach((t) => {
+            if (!remoteStream.getTracks().some((e) => e.id === t.id)) {
+              remoteStream.addTrack(t);
+            }
+          });
+        } else if (ev.track) {
+          remoteStream.addTrack(ev.track);
+        }
+        video.play().catch(() => {});
+        if (ev.track.kind === 'audio') {
+          startAudioAnalysis(remoteStream);
+        }
+      };
+
+      peer.onconnectionstatechange = () => {
+        if (pc !== peer) return;
+        const st = peer.connectionState;
+        if (st === 'connected') {
+          post('state', { state: 'live' });
+          startMotionAnalysis();
+        } else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+          post('state', { state: 'reconnecting' });
+          scheduleReconnect();
+        }
+      };
+
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+
+      await new Promise((resolve) => {
+        if (peer.iceGatheringState === 'complete') return resolve();
+        const done = () => {
+          if (peer.iceGatheringState === 'complete') {
+            peer.removeEventListener('icegatheringstatechange', done);
+            resolve();
+          }
+        };
+        peer.addEventListener('icegatheringstatechange', done);
+        setTimeout(resolve, 600);
+      });
+
+      if (stopped || pc !== peer) return;
+
+      const resp = await fetch(`${bridgeBase}/local/webrtc/offer`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          baby_uid: currentBabyUID,
+          offer_sdp: peer.localDescription.sdp,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(`offer HTTP ${resp.status}`);
+      }
+      const data = await resp.json();
+      if (stopped || pc !== peer) {
+        if (data.session_id) {
+          fetch(`${bridgeBase}/local/webrtc/${encodeURIComponent(data.session_id)}`, {
+            method: 'DELETE',
+            headers: authHeaders(),
+          }).catch(() => {});
+        }
+        return;
+      }
+      sessionId = data.session_id;
+      await peer.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
+      video.play().catch(() => {});
+      applyAudioState();
+    } catch (err) {
+      post('state', { state: 'error', message: String(err) });
+      scheduleReconnect();
+    }
+  }
+
+  function scheduleReconnect() {
+    if (stopped || reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!stopped && currentBabyUID) {
+        connect(bridgeBase, currentBabyUID, authToken);
+      }
+    }, 2500);
+  }
+
+  video.addEventListener('playing', () => {
+    post('state', { state: 'live' });
+    startMotionAnalysis();
+  });
+
+  window.NanitPlayer = {
+    connect(baseUrl, babyUID, token) {
+      connect(baseUrl, babyUID, token);
+    },
+    disconnect() {
+      stopped = true;
+      teardown(true);
+      post('state', { state: 'idle' });
+    },
+    setAudio(isMuted, vol) {
+      muted = Boolean(isMuted);
+      if (typeof vol === 'number') volume = Math.max(0, Math.min(1, vol));
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      applyAudioState();
+    },
+  };
+
+  post('ready', {});
+})();
+</script>
+</body>
+</html>
