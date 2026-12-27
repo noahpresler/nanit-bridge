@@ -1863,6 +1863,68 @@ class StreamerTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_stalled_feed_drops_attached_viewers_so_they_reconnect(self):
+        sessions_list: list[dict] = [
+            {"id": "sess-black", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}
+        ]
+
+        def handler(method, path, body, headers):
+            if path == "/monitors:sessions":
+                return Resp(200, {"sessions": list(sessions_list), "ice_servers": ICE_SERVERS})
+            return Resp(200, {"ok": True})
+
+        http = RouterHttp(handler)
+        backend = FakeNanitBackend()
+
+        class QueueTrack(FakeTrack):
+            def __init__(self, kind: str):
+                super().__init__(kind)
+                self.queue: asyncio.Queue = asyncio.Queue()
+
+            async def recv(self):
+                return await self.queue.get()
+
+        class QueuePlayer(FakePlayer):
+            def __init__(self, url, *, format, options):  # noqa: A002
+                super().__init__(url, format=format, options=options)
+                self.video = QueueTrack("video")
+
+        players: list[QueuePlayer] = []
+
+        def make_player(url, *, format, options):  # noqa: A002
+            p = QueuePlayer(url, format=format, options=options)
+            players.append(p)
+            return p
+
+        class PassRelay:
+            def subscribe(self, track, buffered=True):
+                return track
+
+        ms, _, _, _, _, _ = self._make_streamer(
+            backend,
+            http,
+            player_factory=make_player,
+            extra_kwargs={"relay_factory": PassRelay, "local_rtmp": False, "upstream_stale_after": 0.05},
+        )
+
+        async def run():
+            await ms.reconcile_sessions()
+            upstream = ms._upstreams[BABY.uid]
+            pc = upstream.sessions["sess-black"]
+            await players[0].video.queue.put(object())
+            await asyncio.sleep(0.02)
+            self.assertIn(BABY.uid, ms._upstreams, "frames flowing: viewer stays")
+
+            # Frames stop with a viewer attached: the viewer is closed and the dead feed torn down.
+            await asyncio.sleep(0.12)
+            self.assertTrue(pc.closed)
+            self.assertNotIn(BABY.uid, ms._upstreams)
+            self.assertNotIn("sess-black", ms.active_session_ids)
+            self.assertTrue(players[0].closed)
+            await ms.close_all()
+
+        asyncio.run(run())
+
     def test_keyframe_requested_on_pc_connected_with_followup(self):
         sessions_payload = {
             "sessions": [{"id": "sess-kf", "child_id": CHILD, "state": "requested", "offer_sdp": "v=0\r\n"}],

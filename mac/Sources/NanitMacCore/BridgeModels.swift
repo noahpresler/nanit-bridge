@@ -243,8 +243,9 @@ public enum BridgeJSONDecoder {
 
 public enum MonitorFormatters {
     /// Format elapsed nap duration concisely: "12m", "1h 08m", "11h 15m".
-    public static func napDuration(since start: Date?, now: Date = Date()) -> String {
-        guard let start else { return "Live" }
+    /// Elapsed nap time, or nil when no nap is open (the notch then shows no words, only the sound bars).
+    public static func napDuration(since start: Date?, now: Date = Date()) -> String? {
+        guard let start else { return nil }
         let seconds = max(0, Int(now.timeIntervalSince(start)))
         let totalMinutes = seconds / 60
         let hours = totalMinutes / 60

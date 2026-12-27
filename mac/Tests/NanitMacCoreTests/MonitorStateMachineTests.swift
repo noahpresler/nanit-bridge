@@ -194,6 +194,7 @@ final class MonitorStateMachineTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         XCTAssertEqual(MonitorFormatters.napDuration(since: start, now: start.addingTimeInterval(68 * 60)), "1h 08m")
         XCTAssertEqual(MonitorFormatters.napDuration(since: start, now: start.addingTimeInterval(675 * 60)), "11h 15m")
+        XCTAssertNil(MonitorFormatters.napDuration(since: nil), "no nap open: no words beside the notch")
     }
 
     func testPairingLinkParsingDeepLinkAndRawAddress() {

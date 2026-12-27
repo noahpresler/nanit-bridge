@@ -180,6 +180,36 @@ enum PreviewRenderer {
         })
         popover("snoozed-rest-of-day", { sm in sm.snooze(until: SnoozePreset.restOfDay.endDate(from: Date())) })
         popover("away", { sm in sm.setAwayFromHome(true) })
+
+        // Notch island: beside the notch and the open card, with and without a nap, live and busy.
+        let awakeBaby = BabyMonitorStatus(
+            babyUID: "demo", name: "Maya", asleep: false, napActive: false, roomTempC: 21.4, humidity: 46
+        )
+        func island(_ name: String, baby: BabyMonitorStatus, hovering: Bool, phase: StreamPhase) {
+            let model = MonitorAppModel(endpoint: BridgeEndpointConfig(baseURLString: "http://127.0.0.1:1"))
+            var sm = MonitorStateMachine()
+            sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [baby]), now: Date())
+            sm.setManualWatch(true)
+            sm.setHovering(hovering)
+            model.debugSetState(sm)
+            model.player.debugSetPhase(phase)
+            let metrics = DisplayNotchMetrics(
+                screenFrame: NSRect(x: 0, y: 0, width: 1512, height: 982),
+                visibleFrame: NSRect(x: 0, y: 0, width: 1512, height: 945),
+                hasHardwareNotch: true, notchWidth: 185, notchHeight: 32
+            )
+            let size = metrics.panelSize(for: model.state.presentationMode)
+            let view = NotchIslandView(model: model, metrics: metrics)
+                .frame(width: size.width, height: size.height)
+                .padding(20)
+                .background(Color(white: 0.55))
+            write(view, to: out.appendingPathComponent("island-\(name).png"))
+        }
+        island("calm-nap", baby: baby, hovering: false, phase: .live)
+        island("calm-no-nap", baby: awakeBaby, hovering: false, phase: .live)
+        island("open-nap-live", baby: baby, hovering: true, phase: .live)
+        island("open-no-nap-live", baby: awakeBaby, hovering: true, phase: .live)
+        island("open-busy", baby: awakeBaby, hovering: true, phase: .error(WebRTCPlayerController.busyMessage))
         return true
     }
 

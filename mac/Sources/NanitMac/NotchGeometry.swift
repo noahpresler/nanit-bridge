@@ -63,9 +63,9 @@ public struct DisplayNotchMetrics: Equatable {
             return NSSize(width: 336, height: topPad + bodyHeight)
         case .expanded:
             let topPad: CGFloat = hasHardwareNotch ? notchHeight : 8
-            return NSSize(width: 364, height: topPad + 296)
+            return NSSize(width: 364, height: topPad + 280)
         case .pinned:
-            return NSSize(width: 364, height: 304)
+            return NSSize(width: 364, height: 288)
         case .bridgeOffline, .cameraSleepMode:
             let topPad: CGFloat = hasHardwareNotch ? notchHeight : 8
             return NSSize(width: 306, height: topPad + 66)
