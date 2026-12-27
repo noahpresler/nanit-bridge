@@ -93,6 +93,13 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
 
         model.start()
 
+        AppMover.ejectVolumeIfAsked()
+        // Opened straight from the disk image: move to Applications before anything else.
+        if AppMover.needsMove {
+            setup.show(firstRun: true, moveFirst: true)
+            return
+        }
+
         // First run: setup opens as a larger island in the notch, then shows how it works.
         if !hasConfiguredBridge && !defaults.bool(forKey: Self.onboardingCompletedKey) {
             setup.show(firstRun: true)

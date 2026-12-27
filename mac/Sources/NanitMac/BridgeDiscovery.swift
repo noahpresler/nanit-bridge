@@ -54,7 +54,8 @@ public final class BridgeDiscovery: NSObject, ObservableObject, NetServiceBrowse
                 isLocalMac: true
             )
             let peers = await Task.detached { TailscalePeers.online() }.value
-            // Wait for every peer to answer, but never longer than 3.2s for slow or firewalled ones.
+            // Wait for every peer to answer, but never longer than 6s: a first Tailscale connection
+            // can take a few seconds to find a route.
             await withTaskGroup(of: Bool.self) { group in
                 for peer in peers.prefix(32) {
                     group.addTask { @MainActor in
@@ -67,7 +68,7 @@ public final class BridgeDiscovery: NSObject, ObservableObject, NetServiceBrowse
                     }
                 }
                 group.addTask {
-                    try? await Task.sleep(for: .milliseconds(3200))
+                    try? await Task.sleep(for: .milliseconds(6000))
                     return true
                 }
                 var remaining = min(peers.count, 32)

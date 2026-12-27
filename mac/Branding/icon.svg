@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232B26"/><stop offset="1" stop-color="#131815"/></linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+    <mask id="moon"><rect width="1024" height="1024" fill="#fff"/><circle cx="586" cy="596" r="132" fill="#000"/></mask>
+    <filter id="s" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity=".32"/></filter>
+  </defs>
+  <g filter="url(#s)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g)"/>
+  </g>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="190" fill="#000"/>
+    <path d="M236 290 H788 V332 Q788 396 724 396 H300 Q236 396 236 332 Z" fill="#000"/>
+    <circle cx="300" cy="342" r="16" fill="#A7C9CA"/>
+    <rect x="336" y="318" width="84" height="50" rx="12" fill="#2A332D" stroke="#C4D1B5" stroke-opacity=".4" stroke-width="3"/>
+    <rect x="654" y="326" width="12" height="34" rx="6" fill="#C4D1B5"/>
+    <rect x="680" y="314" width="12" height="58" rx="6" fill="#C4D1B5"/>
+    <rect x="706" y="330" width="12" height="26" rx="6" fill="#C4D1B5"/>
+    <circle cx="512" cy="652" r="150" fill="#C4D1B5" mask="url(#moon)"/>
+    <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#fff" stroke-opacity=".06" stroke-width="2"/>
+  </g>
+</svg>

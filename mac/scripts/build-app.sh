@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$ROOT/build/NanitMac.app"
 CONTENTS="$APP_DIR/Contents"
 
-VERSION="${VERSION:-1.2.2}"
+VERSION="${VERSION:-1.3.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
 UNIVERSAL="${UNIVERSAL:-0}"
 MAKE_DMG="${MAKE_DMG:-0}"
@@ -35,6 +35,7 @@ cp "$BIN" "$CONTENTS/MacOS/NanitMac"
 if [ -d "$BUNDLE_RES" ]; then
   cp -R "$BUNDLE_RES" "$CONTENTS/Resources/"
 fi
+cp "$ROOT/Branding/NanitMac.icns" "$CONTENTS/Resources/NanitMac.icns"
 
 # Embed Sparkle.framework if present in SwiftPM build output or artifacts
 SPARKLE_FW=""
@@ -89,6 +90,8 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <string>${BUILD_NUMBER}</string>
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
+  <key>CFBundleIconFile</key>
+  <string>NanitMac</string>
   <key>CFBundleExecutable</key>
   <string>NanitMac</string>
   <key>CFBundlePackageType</key>
@@ -127,7 +130,8 @@ PLIST
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 if [ -z "$SIGN_ID" ]; then
-  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application|Apple Development/{print $2; exit}' || true)"
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application/{print $2; exit}' || true)"
+  [ -z "$SIGN_ID" ] && SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/{print $2; exit}' || true)"
 fi
 
 if [ -n "$SIGN_ID" ]; then
@@ -151,13 +155,26 @@ rm -f "$ROOT/build/NanitMac.zip"
 echo "Built $APP_DIR and $ROOT/build/NanitMac.zip"
 
 if [ "$MAKE_DMG" = "1" ]; then
-  DMG_STAGE="$ROOT/build/dmg-stage"
   DMG_OUT="$ROOT/build/NanitMac.dmg"
-  rm -rf "$DMG_STAGE" "$DMG_OUT"
-  mkdir -p "$DMG_STAGE"
-  cp -R "$APP_DIR" "$DMG_STAGE/"
-  ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Miara nap monitor" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
-  rm -rf "$DMG_STAGE"
+  rm -f "$DMG_OUT"
+  DMGBUILD="${DMGBUILD:-$(command -v dmgbuild || true)}"
+  if [ -n "$DMGBUILD" ]; then
+    # Porcelain window: app on the left, Applications on the right, "drag, then open" steps.
+    "$DMGBUILD" -s "$ROOT/scripts/dmg-settings.py" -D app="$APP_DIR" "Miara nap monitor" "$DMG_OUT"
+  else
+    echo "dmgbuild not found (pip install dmgbuild); building a plain DMG."
+    DMG_STAGE="$ROOT/build/dmg-stage"
+    rm -rf "$DMG_STAGE"
+    mkdir -p "$DMG_STAGE"
+    cp -R "$APP_DIR" "$DMG_STAGE/"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "Miara nap monitor" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
+    rm -rf "$DMG_STAGE"
+  fi
+  case "$SIGN_ID" in
+    "Developer ID Application"*)
+      codesign --force --timestamp --sign "$SIGN_ID" "$DMG_OUT"
+      ;;
+  esac
   echo "Built $DMG_OUT"
 fi

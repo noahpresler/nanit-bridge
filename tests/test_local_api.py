@@ -269,6 +269,44 @@ class LocalApiTests(unittest.IsolatedAsyncioTestCase):
             ["192.168.86.39", "100.109.0.45"],
         )
 
+    async def test_same_tailscale_account_needs_no_token(self):
+        self.server.token = "secret-token-123"
+        orig_owner, orig_whois = local_api.tailnet_owner_login, local_api.tailnet_login_for
+        local_api.tailnet_owner_login = lambda: "noah@presler.me"
+        local_api.tailnet_login_for = lambda ip: {"100.95.75.108": "Noah@Presler.me", "100.70.1.2": "guest@example.com"}.get(ip)
+        try:
+            async with aiohttp.ClientSession() as http:
+                # Through `tailscale serve`: loopback plus the identity header.
+                async with http.get(f"{self.base}/local/status", headers={"Tailscale-User-Login": "noah@presler.me"}) as r:
+                    self.assertEqual(r.status, 200)
+                async with http.get(f"{self.base}/local/status", headers={"Tailscale-User-Login": "guest@example.com"}) as r:
+                    self.assertEqual(r.status, 401)
+                async with http.get(f"{self.base}/local/status") as r:
+                    self.assertEqual(r.status, 401)
+
+            def req(remote, headers=None):
+                return SimpleNamespace(remote=remote, headers=headers or {}, query={})
+
+            # Direct to the Tailscale address: `tailscale whois` names the account.
+            self.assertTrue(await self.server._authorized(req("100.95.75.108")))
+            self.assertFalse(await self.server._authorized(req("100.70.1.2")))
+            self.assertFalse(await self.server._authorized(req("100.99.9.9")))
+            # A LAN address never gets in on an identity header.
+            self.assertFalse(await self.server._authorized(req("192.168.1.30", {"Tailscale-User-Login": "noah@presler.me"})))
+
+            local_api.os.environ["NANIT_TRUST_TAILNET"] = "0"
+            self.assertFalse(await self.server._authorized(req("100.95.75.108")))
+        finally:
+            local_api.os.environ.pop("NANIT_TRUST_TAILNET", None)
+            local_api.tailnet_owner_login, local_api.tailnet_login_for = orig_owner, orig_whois
+
+    def test_tailscale_address_ranges(self):
+        self.assertTrue(local_api.is_tailscale_ip("100.64.0.1"))
+        self.assertTrue(local_api.is_tailscale_ip("100.127.255.254"))
+        self.assertFalse(local_api.is_tailscale_ip("100.128.0.1"))
+        self.assertFalse(local_api.is_tailscale_ip("192.168.1.2"))
+        self.assertTrue(local_api.is_tailscale_ip("fd7a:115c:a1e0::1"))
+
     async def test_default_pc_factory_empty_list_disables_default_stun(self):
         if not streamer.HAS_WEBRTC:
             self.skipTest("aiortc not installed")
