@@ -6,6 +6,8 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
     public let lastSync: Date?
     public let hostName: String?
     public let babies: [BabyMonitorStatus]
+    /// The family's Miara units when the bridge can read them ("F" or "C").
+    public let units: BridgeUnits?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -13,6 +15,7 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
         case lastSync = "last_sync"
         case hostName = "host_name"
         case babies
+        case units
     }
 
     public init(
@@ -20,13 +23,15 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
         serverTime: Date? = nil,
         lastSync: Date? = nil,
         hostName: String? = nil,
-        babies: [BabyMonitorStatus]
+        babies: [BabyMonitorStatus],
+        units: BridgeUnits? = nil
     ) {
         self.ok = ok
         self.serverTime = serverTime
         self.lastSync = lastSync
         self.hostName = hostName
         self.babies = babies
+        self.units = units
     }
 }
 
@@ -284,5 +289,32 @@ public enum MonitorFormatters {
         default:
             return nil
         }
+    }
+}
+
+public struct BridgeUnits: Codable, Equatable, Sendable {
+    public let temperature: String?
+
+    public init(temperature: String?) {
+        self.temperature = temperature
+    }
+}
+
+/// °F or °C for room temperature: the parent's own choice on this Mac wins, then the family's
+/// Miara units (from the bridge), then °F.
+public enum TemperaturePreference {
+    public static let choiceKey = "NanitUseFahrenheit"
+
+    public static func useFahrenheit(choice: Bool?, bridgeUnit: String?) -> Bool {
+        if let choice { return choice }
+        switch bridgeUnit?.uppercased() {
+        case "C": return false
+        case "F": return true
+        default: return true
+        }
+    }
+
+    public static func storedChoice(_ store: UserDefaults = .standard) -> Bool? {
+        store.object(forKey: choiceKey) as? Bool
     }
 }

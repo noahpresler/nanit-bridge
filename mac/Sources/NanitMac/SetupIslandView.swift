@@ -12,6 +12,7 @@ enum SetupStep: Equatable {
     case preferences(DiscoveredBridge)
     case tour(page: Int, bridge: DiscoveredBridge)
     case moveToApplications(error: String?)
+    case loginItemApproval
     // No bridge answered: the three ways to set one up.
     case chooseSetup
     case macSignIn(error: String?)
@@ -367,6 +368,7 @@ struct SetupIslandView: View {
         case .preferences: return "prefs"
         case .tour(let page, _): return "tour-\(page)"
         case .moveToApplications: return "move"
+        case .loginItemApproval: return "login-item"
         case .chooseSetup: return "choose"
         case .macSignIn: return "mac-sign-in"
         case .macCode: return "mac-code"
@@ -430,6 +432,8 @@ struct SetupIslandView: View {
             checkingView(host: host)
         case .preferences(let bridge):
             preferencesView(bridge)
+        case .loginItemApproval:
+            LoginItemApprovalView(onDone: { model.onClose() })
         case .moveToApplications(let error):
             moveView(error: error)
         case .tour(let page, let bridge):
@@ -466,7 +470,7 @@ struct SetupIslandView: View {
             Text("Move to Applications first")
                 .font(MiaraFonts.serif(20))
                 .foregroundStyle(MiaraPalette.charcoalInk)
-            Text("You opened Miara nap monitor from the disk image. It needs to live in Applications to start at login and update itself.")
+            Text("You opened Nanit Notch from the disk image. It needs to live in Applications to start at login and update itself.")
                 .font(MiaraFonts.sans(12.5))
                 .foregroundStyle(MiaraPalette.charcoalInkMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -596,7 +600,7 @@ struct SetupIslandView: View {
             Text("Local Network access is off")
                 .font(MiaraFonts.serif(20))
                 .foregroundStyle(MiaraPalette.charcoalInk)
-            Text("Turn on Miara nap monitor in Privacy & Security › Local Network to find a bridge on home Wi-Fi.")
+            Text("Turn on Nanit Notch in Privacy & Security › Local Network to find a bridge on home Wi-Fi.")
                 .font(MiaraFonts.sans(12.5))
                 .foregroundStyle(MiaraPalette.charcoalInkMuted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1159,6 +1163,52 @@ extension SetupStep {
         switch self {
         case .otherComputer, .codingAgent: return true
         default: return false
+        }
+    }
+}
+
+/// Shown after setup when macOS holds the login item for approval. Closes by itself once it's on.
+private struct LoginItemApprovalView: View {
+    let onDone: () -> Void
+    @State private var approved = LoginItemController.isEnabled
+    private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(approved ? "Nanit Notch opens at login" : "Let Nanit Notch open at login")
+                .font(MiaraFonts.serif(20))
+                .foregroundStyle(MiaraPalette.charcoalInk)
+            Text(
+                approved
+                    ? "It will be in your menu bar every time this Mac starts."
+                    : "macOS asks first. In Login Items, turn on Nanit Notch."
+            )
+            .font(MiaraFonts.sans(12.5))
+            .foregroundStyle(MiaraPalette.charcoalInkMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 6)
+            HStack {
+                if !approved {
+                    Button("Not now", action: onDone)
+                        .buttonStyle(.plain)
+                        .font(MiaraFonts.sans(12.5, weight: .medium))
+                        .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                }
+                Spacer()
+                Button(approved ? "Done" : "Open Login Items") {
+                    if approved { onDone() } else { LoginItemController.openSystemSettings() }
+                }
+                .buttonStyle(SetupPrimaryButtonStyle(fullWidth: false))
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 18)
+        }
+        .onReceive(poll) { _ in
+            let now = LoginItemController.isEnabled
+            if now && !approved {
+                approved = true
+                Task { try? await Task.sleep(for: .seconds(1.5)); onDone() }
+            }
         }
     }
 }

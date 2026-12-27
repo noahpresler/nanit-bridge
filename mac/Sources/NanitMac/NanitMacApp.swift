@@ -100,7 +100,12 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
 
         model.start()
 
+        if AppMover.renameOldInstallIfNeeded() { return }
         AppMover.ejectVolumeIfAsked()
+        if !AppMover.needsMove {
+            AppMover.removeOldNamedCopy()
+            LoginItemController.repairIfNeeded()
+        }
         // Opened straight from the disk image: move to Applications before anything else.
         if AppMover.needsMove {
             setup.show(firstRun: true, moveFirst: true)

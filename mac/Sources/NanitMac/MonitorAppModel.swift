@@ -9,7 +9,10 @@ public final class MonitorAppModel: ObservableObject {
     @Published public private(set) var state = MonitorStateMachine()
     @Published public private(set) var now = Date()
     @Published public private(set) var streamPhase: StreamPhase = .idle
-    @Published public var useFahrenheit: Bool = false
+    /// °F unless the parent picked °C here or the family's Miara units are metric.
+    @Published public private(set) var useFahrenheit: Bool =
+        TemperaturePreference.useFahrenheit(choice: TemperaturePreference.storedChoice(), bridgeUnit: nil)
+    private var bridgeTemperatureUnit: String?
 
     @Published public private(set) var endpoint: BridgeEndpointConfig
     @Published public private(set) var activeBaseURLString: String
@@ -128,6 +131,7 @@ public final class MonitorAppModel: ObservableObject {
         now = t
         switch event {
         case .status(let response):
+            applyUnits(response.units)
             let wasConnected = state.bridgeConnected
             state.applyBridgeStatus(response, now: t)
             if !wasConnected { refreshHomeNetwork() }
@@ -185,6 +189,21 @@ public final class MonitorAppModel: ObservableObject {
 
     private func syncPlayerAudio() {
         player.setAudio(muted: state.isMuted, volume: state.volume)
+    }
+
+    // MARK: - Units
+
+    /// The parent's own pick on this Mac; it wins over Miara's units from then on.
+    public func setUseFahrenheit(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: TemperaturePreference.choiceKey)
+        useFahrenheit = on
+    }
+
+    private func applyUnits(_ units: BridgeUnits?) {
+        guard let unit = units?.temperature, unit != bridgeTemperatureUnit else { return }
+        bridgeTemperatureUnit = unit
+        let next = TemperaturePreference.useFahrenheit(choice: TemperaturePreference.storedChoice(), bridgeUnit: unit)
+        if next != useFahrenheit { useFahrenheit = next }
     }
 
     // MARK: - Preferences, home Wi-Fi, snooze
@@ -340,6 +359,7 @@ public final class MonitorAppModel: ObservableObject {
             do {
                 let (response, resolved) = try await bridgeClient.fetchStatus()
                 activeBaseURLString = resolved.baseURLString
+                applyUnits(response.units)
                 state.applyBridgeStatus(response, now: Date())
                 syncPlayerConnection()
                 syncPlayerAudio()

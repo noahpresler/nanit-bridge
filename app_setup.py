@@ -98,7 +98,7 @@ def miara_link(data: dict, out, http=None, sleep=None, clock=None, env_file: Pat
     import link
 
     env_file = env_file or bridge.ENV_FILE
-    name = _text(data, "name") or "Miara nap monitor"
+    name = _text(data, "name") or "Nanit Notch"
     kw = {k: v for k, v in (("sleep", sleep), ("clock", clock)) if v is not None}
     client = bridge.Client(os.environ.get("MIARA_BASE", bridge.DEFAULT_BASE), "", http=http, **({"sleep": sleep} if sleep else {}))
     try:
