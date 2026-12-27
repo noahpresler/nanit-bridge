@@ -89,6 +89,72 @@ def detect_tailscale_endpoints(port: int) -> tuple[str | None, str | None]:
     return serve_url, ts_ip_url
 
 
+def tailscale_binary() -> str | None:
+    return shutil.which("tailscale") or (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").exists()
+        else None
+    )
+
+
+_TAILNET_CACHE: dict[str, tuple[float, str | None]] = {}
+_TAILNET_TTL = 600.0
+
+
+def _cached(key: str, fetch: Callable[[], str | None]) -> str | None:
+    import time
+    now = time.monotonic()
+    hit = _TAILNET_CACHE.get(key)
+    if hit and now - hit[0] < _TAILNET_TTL:
+        return hit[1]
+    value = fetch()
+    _TAILNET_CACHE[key] = (now, value)
+    return value
+
+
+def _tailscale_json(*args: str) -> dict | None:
+    ts_bin = tailscale_binary()
+    if not ts_bin:
+        return None
+    try:
+        return json.loads(subprocess.check_output([ts_bin, *args], text=True, timeout=3, stderr=subprocess.DEVNULL))
+    except Exception:
+        return None
+
+
+def tailnet_owner_login() -> str | None:
+    """Login name (e.g. noah@presler.me) of the Tailscale account this bridge is signed in to."""
+    def fetch() -> str | None:
+        data = _tailscale_json("status", "--json") or {}
+        uid = (data.get("Self") or {}).get("UserID")
+        user = (data.get("User") or {}).get(str(uid)) or {}
+        return user.get("LoginName")
+    return _cached("owner", fetch)
+
+
+def tailnet_login_for(ip: str) -> str | None:
+    """Login name of the Tailscale account behind a peer address (`tailscale whois`)."""
+    def fetch() -> str | None:
+        data = _tailscale_json("whois", "--json", ip) or {}
+        return (data.get("UserProfile") or {}).get("LoginName")
+    return _cached("whois:" + ip, fetch)
+
+
+def is_loopback(ip: str) -> bool:
+    return ip in ("127.0.0.1", "::1") or ip.startswith("127.")
+
+
+def is_tailscale_ip(ip: str) -> bool:
+    """100.64.0.0/10 or Tailscale's fd7a:115c:a1e0::/48."""
+    if ip.lower().startswith("fd7a:115c:a1e0:"):
+        return True
+    parts = ip.split(".")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
+        return False
+    a, b = int(parts[0]), int(parts[1])
+    return a == 100 and 64 <= b <= 127
+
+
 def detect_lan_url(port: int) -> str | None:
     """Return `http://<lan_ip>:<port>` for the primary local interface, if available."""
     try:
@@ -196,6 +262,25 @@ class LocalMonitorServer:
             return True
         return False
 
+    async def _authorized(self, request: web.Request) -> bool:
+        """Token, or a Mac signed in to the same Tailscale account as this bridge."""
+        if self._is_authorized(request):
+            return True
+        if os.environ.get("NANIT_TRUST_TAILNET", "1") == "0":
+            return False
+        owner = await asyncio.get_running_loop().run_in_executor(None, tailnet_owner_login)
+        if not owner:
+            return False
+        remote = request.remote or ""
+        if is_loopback(remote):
+            # `tailscale serve` proxies over loopback and names the sender in this header.
+            login = request.headers.get("Tailscale-User-Login", "").strip()
+        elif is_tailscale_ip(remote):
+            login = await asyncio.get_running_loop().run_in_executor(None, tailnet_login_for, remote)
+        else:
+            return False
+        return bool(login) and login.lower() == owner.lower()
+
     def _unauthorized(self) -> web.Response:
         return web.json_response({"error": "unauthorized"}, status=401, headers=self._cors_headers())
 
@@ -278,12 +363,12 @@ class LocalMonitorServer:
         return web.Response(status=204, headers=self._cors_headers())
 
     async def _handle_status(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         return web.json_response(self._status_payload(), headers=self._cors_headers())
 
     async def _handle_events_ws(self, request: web.Request) -> web.StreamResponse:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         ws = web.WebSocketResponse(heartbeat=25.0)
         await ws.prepare(request)
@@ -300,7 +385,7 @@ class LocalMonitorServer:
         return ws
 
     async def _handle_snapshot(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         baby_uid = request.match_info.get("baby_uid", "")
         baby = self.monitor._babies.get(baby_uid)
@@ -314,7 +399,7 @@ class LocalMonitorServer:
         return web.Response(body=data, content_type="image/jpeg", headers=self._cors_headers())
 
     async def _handle_webrtc_offer(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         try:
             body = await request.json()
@@ -339,7 +424,7 @@ class LocalMonitorServer:
         return web.json_response(result, headers=self._cors_headers())
 
     async def _handle_webrtc_close(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         sid = request.match_info.get("session_id", "")
         if sid:
@@ -347,14 +432,14 @@ class LocalMonitorServer:
         return web.json_response({"ok": True}, headers=self._cors_headers())
 
     async def _handle_refresh(self, request: web.Request) -> web.Response:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         if callable(self.trigger_sync):
             self.trigger_sync()
         return web.json_response({"ok": True}, headers=self._cors_headers())
 
     async def _handle_download(self, request: web.Request) -> web.StreamResponse:
-        if not self._is_authorized(request):
+        if not await self._authorized(request):
             return self._unauthorized()
         path = self.app_zip_path
         if path is None or not path.is_file():

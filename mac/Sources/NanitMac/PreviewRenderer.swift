@@ -68,6 +68,9 @@ enum PreviewRenderer {
             ("10-tour-1", .tour(page: 0, bridge: lan), { _ in }),
             ("11-tour-2", .tour(page: 1, bridge: lan), { _ in }),
             ("12-tour-3", .tour(page: 2, bridge: lan), { _ in }),
+            ("13-move", .moveToApplications(error: nil), { _ in }),
+            ("14-move-error", .moveToApplications(error: "Move cancelled. Nothing was changed."), { _ in }),
+            ("15-found-token", .connect(error: nil, needsToken: true), { $0.tokenHost = "Noah’s Mac Mini"; $0.address = "http://100.90.12.4:18492" }),
         ]
         for notch in [true, false] {
             for (name, step, configure) in steps {

@@ -47,7 +47,7 @@ final class SetupIslandController {
     /// - Parameters:
     ///   - firstRun: also plays the three-step tour after the preferences step.
     ///   - pairingLink: a `nanitmac://` link to check instead of scanning.
-    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil) {
+    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil, moveFirst: Bool = false) {
         close(animated: false)
 
         let screen = DisplayNotchMetrics.activeScreen() ?? NSScreen.screens.first!
@@ -106,7 +106,9 @@ final class SetupIslandController {
             p.animator().alphaValue = 1
         }
 
-        if let pairingLink {
+        if moveFirst {
+            model.step = .moveToApplications(error: nil)
+        } else if let pairingLink {
             model.openPairingLink(pairingLink)
         } else {
             model.startScan()

@@ -11,6 +11,7 @@ enum SetupStep: Equatable {
     case checkingLink(String)
     case preferences(DiscoveredBridge)
     case tour(page: Int, bridge: DiscoveredBridge)
+    case moveToApplications(error: String?)
 }
 
 /// Everything the setup island decides, handed back when the parent finishes.
@@ -107,7 +108,7 @@ final class SetupIslandModel: ObservableObject {
 
     func choose(_ bridge: DiscoveredBridge) {
         if bridge.requiresToken {
-            address = bridge.endpoint.baseURLString
+            address = ""
             token = ""
             tokenHost = bridge.hostName
             tokenBridge = bridge
@@ -181,6 +182,18 @@ final class SetupIslandModel: ObservableObject {
             case .failure:
                 step = .connect(error: "No bridge answered at \(host).", needsToken: isTokenStep)
             }
+        }
+    }
+
+    // MARK: Move
+
+    func moveToApplications() {
+        isConnecting = true
+        do {
+            try AppMover.moveAndRelaunch()
+        } catch {
+            isConnecting = false
+            step = .moveToApplications(error: error.localizedDescription)
         }
     }
 
@@ -279,6 +292,7 @@ struct SetupIslandView: View {
         case .checkingLink: return "checking"
         case .preferences: return "prefs"
         case .tour(let page, _): return "tour-\(page)"
+        case .moveToApplications: return "move"
         }
     }
 
@@ -331,8 +345,44 @@ struct SetupIslandView: View {
             checkingView(host: host)
         case .preferences(let bridge):
             preferencesView(bridge)
+        case .moveToApplications(let error):
+            moveView(error: error)
         case .tour(let page, let bridge):
             tourView(page: page, bridge: bridge)
+        }
+    }
+
+    // MARK: - Opened from the disk image
+
+    private func moveView(error: String?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Move to Applications first")
+                .font(MiaraFonts.serif(20))
+                .foregroundStyle(MiaraPalette.charcoalInk)
+            Text("You opened Miara nap monitor from the disk image. It needs to live in Applications to start at login and update itself.")
+                .font(MiaraFonts.sans(12.5))
+                .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 6)
+            if let error {
+                Label {
+                    Text(error).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.circle")
+                }
+                .font(MiaraFonts.sans(12.5))
+                .foregroundStyle(MiaraPalette.clayDark)
+                .padding(.top, 10)
+            }
+            HStack {
+                SetupTextButton("Quit") { NSApp.terminate(nil) }
+                Spacer()
+                Button(model.isConnecting ? "Moving" : "Move and open") { model.moveToApplications() }
+                    .buttonStyle(SetupPrimaryButtonStyle(fullWidth: false))
+                    .disabled(model.isConnecting)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 18)
         }
     }
 
@@ -379,28 +429,27 @@ struct SetupIslandView: View {
 
     private func connectView(error: String?, needsToken: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(needsToken ? "Add the bridge token" : "Connect your bridge")
+            Text(needsToken ? "Pair with \(model.tokenHost ?? "your bridge")" : "Connect your bridge")
                 .font(MiaraFonts.serif(20))
                 .foregroundStyle(MiaraPalette.charcoalInk)
             Text(
                 needsToken
-                    ? "Found on \(model.tokenHost ?? "your bridge computer"). Run bridge.py pair there, then paste the link it prints, or just its token."
-                    : "No bridge on this Mac, home Wi-Fi or Tailscale. Paste the link from bridge.py pair, or the bridge’s address."
+                    ? "Found it, but it wants its pairing link. On that computer, run this in the nanit-bridge folder:"
+                    : "Nothing answered on this Mac, home Wi-Fi or your Tailscale. On the computer that runs the bridge, run this in the nanit-bridge folder:"
             )
             .font(MiaraFonts.sans(12.5))
             .foregroundStyle(MiaraPalette.charcoalInkMuted)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 6)
 
+            CommandBox(command: ".venv/bin/python bridge.py pair")
+                .padding(.top, 10)
+
             VStack(spacing: 8) {
-                SetupField(placeholder: "nanitmac://connect… or http://100.x.x.x:18492", text: $model.address)
+                SetupField(placeholder: "Paste the nanitmac:// link it prints", text: $model.address)
                     .onSubmit { model.connect() }
-                if needsToken {
-                    SetupField(placeholder: "Bridge token", text: $model.token, secure: true)
-                        .onSubmit { model.connect() }
-                }
             }
-            .padding(.top, 14)
+            .padding(.top, 10)
 
             if let error {
                 Label {
@@ -519,8 +568,10 @@ struct SetupIslandView: View {
     private func preferencesView(_ bridge: DiscoveredBridge) -> some View {
         let name = bridge.primaryChildName
         let remote = !SetupIslandModel.isHomeLAN(bridge)
+        let host = bridge.endpoint.baseHTTPURL.host ?? ""
+        let viaTailscale = host.hasSuffix(".ts.net") || HomeNetwork.parseIPv4(host).map { ($0 >> 22) == (100 << 2 | 1) } == true
         let detail = [
-            bridge.isLocalMac ? "This Mac" : bridge.hostName,
+            bridge.isLocalMac ? "This Mac" : (viaTailscale ? "\(bridge.hostName) · Tailscale" : bridge.hostName),
             bridge.roomSummary,
         ].compactMap { $0 }.joined(separator: " · ")
 
@@ -537,7 +588,7 @@ struct SetupIslandView: View {
                         .font(MiaraFonts.sans(12))
                         .monospacedDigit()
                         .foregroundStyle(MiaraPalette.charcoalInkMuted)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
@@ -787,6 +838,40 @@ private struct KeyCap: View {
 }
 
 // MARK: - Shared controls
+
+/// A shell command shown in monospace with a one-click Copy.
+private struct CommandBox: View {
+    let command: String
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(command)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(MiaraPalette.charcoalInk)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Button(copied ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+                copied = true
+                Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+            }
+            .buttonStyle(.plain)
+            .font(MiaraFonts.sans(12, weight: .semibold))
+            .foregroundStyle(MiaraPalette.paleOlive)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(MiaraPalette.charcoalGreen, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(MiaraPalette.charcoalHairline, lineWidth: 0.75)
+        )
+    }
+}
 
 struct SnapshotThumb: View {
     let image: NSImage?
