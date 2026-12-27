@@ -31,6 +31,7 @@ private final class SetupIslandPanel: NSPanel {
 final class SetupIslandController {
     private let monitor: MonitorAppModel
     private let discovery = BridgeDiscovery()
+    private let updater: BridgeUpdater
     private var panel: SetupIslandPanel?
     private var model: SetupIslandModel?
     private var metrics: DisplayNotchMetrics?
@@ -39,8 +40,9 @@ final class SetupIslandController {
     /// Called whenever the island goes away, however setup ended.
     var onDismiss: () -> Void = {}
 
-    init(monitor: MonitorAppModel, onComplete: @escaping (SetupResult) -> Void) {
+    init(monitor: MonitorAppModel, updater: BridgeUpdater, onComplete: @escaping (SetupResult) -> Void) {
         self.monitor = monitor
+        self.updater = updater
         self.onComplete = onComplete
     }
 
@@ -49,14 +51,14 @@ final class SetupIslandController {
     /// - Parameters:
     ///   - firstRun: also plays the three-step tour after the preferences step.
     ///   - pairingLink: a `nanitmac://` link to check instead of scanning.
-    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil, moveFirst: Bool = false, connectMiara: Bool = false) {
+    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil, moveFirst: Bool = false, connectMiara: Bool = false, updateFor: DiscoveredBridge? = nil) {
         close(animated: false)
 
         let screen = DisplayNotchMetrics.activeScreen() ?? NSScreen.screens.first!
         let metrics = DisplayNotchMetrics.forScreen(screen)
         self.metrics = metrics
 
-        let model = SetupIslandModel(discovery: discovery, preferences: monitor.preferences, showsTour: firstRun)
+        let model = SetupIslandModel(discovery: discovery, updater: updater, preferences: monitor.preferences, showsTour: firstRun)
         model.onFinish = { [weak self] result in
             guard let self else { return }
             LoginItemController.setEnabled(result.startAtLogin)
@@ -113,7 +115,10 @@ final class SetupIslandController {
             p.animator().alphaValue = 1
         }
 
-        if connectMiara {
+        if let updateFor {
+            model.updateOnly = true
+            model.askToUpdate(updateFor)
+        } else if connectMiara {
             model.flow.reconnectOnly = true
             model.flow.babyName = monitor.state.baby?.name ?? "your baby"
             model.step = .macMiaraOffer(error: nil)
@@ -129,6 +134,7 @@ final class SetupIslandController {
     func close(animated: Bool) {
         shrinkTask?.cancel()
         discovery.stopScan()
+        updater.stopWatching()
         guard let p = panel else { return }
         panel = nil
         model?.flow.cancel()

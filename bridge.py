@@ -1363,7 +1363,7 @@ def mark_healthy() -> None:
         pass
 
 
-def make_updates(monitor, state: dict, main_task):
+def make_updates(monitor, state: dict, main_task, on_change=None):
     """The update controller and the task that drives it, or (None, None) where updating isn't possible
     (a copy that isn't the install folder's own, e.g. tests with no updater)."""
     try:
@@ -1372,9 +1372,11 @@ def make_updates(monitor, state: dict, main_task):
         print(f"{stamp()} Updates are off: {exc}", file=sys.stderr)
         return None, None
 
-    def idle() -> bool:
+    def idle(asked: bool = False) -> bool:
         now = datetime.now(timezone.utc)
-        if is_asleep(state) or is_settling(state, now) or recently_active(state, now, UPDATE_QUIET):
+        if is_asleep(state) or is_settling(state, now):
+            return False
+        if not asked and recently_active(state, now, UPDATE_QUIET):
             return False
         return not (getattr(monitor, "_session_to_baby", None) or getattr(monitor, "_local_session_ids", None))
 
@@ -1383,11 +1385,16 @@ def make_updates(monitor, state: dict, main_task):
 
     async def drive() -> None:
         loop = asyncio.get_running_loop()
+        shown = controller.status()
         while not controller.restart:
             try:
                 await loop.run_in_executor(None, controller.step)
             except Exception as exc:
                 print(f"{stamp()} Update check failed: {exc}", file=sys.stderr)
+            if controller.status() != shown:
+                shown = controller.status()
+                if on_change is not None:
+                    await on_change()
             if controller.restart:
                 break
             await asyncio.sleep(10)
@@ -1468,8 +1475,13 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
         sync_task.add_done_callback(_consume_task_exception)
 
     reconcile_task = asyncio.create_task(monitor.reconcile_loop())
-    updates, update_task = make_updates(monitor, state, asyncio.current_task())
     local_server: local_api.LocalMonitorServer | None = None
+
+    async def _update_changed() -> None:
+        if local_server is not None:
+            await local_server.broadcast_status()
+
+    updates, update_task = make_updates(monitor, state, asyncio.current_task(), _update_changed)
     local_port = local_api.configured_local_port()
     if local_port > 0:
         local_server = local_api.LocalMonitorServer(

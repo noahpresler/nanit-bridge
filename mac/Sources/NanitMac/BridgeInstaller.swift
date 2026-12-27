@@ -20,19 +20,56 @@ struct BridgeInstallError: LocalizedError, Sendable {
 /// (a half-downloaded file resumes) and running it when finished does nothing.
 enum BridgeInstaller {
     static var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? BridgeInstallLayout.fallbackVersion
+        testSetting("NANITMAC_TEST_APP_VERSION") ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? BridgeInstallLayout.fallbackVersion
     }
 
-    static var folder: URL { BridgeInstallLayout.installFolder() }
+    static var folder: URL {
+        if let dir = testSetting("NANITMAC_TEST_FOLDER") { return URL(fileURLWithPath: dir, isDirectory: true) }
+        return BridgeInstallLayout.installFolder()
+    }
+    private static var label: String { testSetting("NANITMAC_TEST_LABEL") ?? "local.nanit-bridge" }
+
+    /// Debug builds only: point the updater at a throwaway bridge and a locally signed release.
+    private static func testSetting(_ name: String) -> String? {
+        #if DEBUG
+        return ProcessInfo.processInfo.environment[name]
+        #else
+        return nil
+        #endif
+    }
     static var python: URL { folder.appendingPathComponent(".venv/bin/python") }
     private static var uv: URL { folder.appendingPathComponent("tools/uv") }
 
-    static var isInstalled: Bool {
+    /// The version in the app's own bridge folder. The bridge updates itself, so its version.py wins
+    /// over the marker this installer left.
+    static var installedVersion: String? {
+        guard FileManager.default.fileExists(atPath: folder.appendingPathComponent("bridge.py").path) else { return nil }
+        if let text = try? String(contentsOf: folder.appendingPathComponent("version.py"), encoding: .utf8),
+           let v = BridgeVersion.inVersionFile(text) { return v }
+        return (try? String(contentsOf: folder.appendingPathComponent(".source-version"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Set up completely at some point, whatever its version.
+    static var isPresent: Bool {
         let fm = FileManager.default
-        let marker = try? String(contentsOf: folder.appendingPathComponent(".installed"), encoding: .utf8)
-        return marker?.trimmingCharacters(in: .whitespacesAndNewlines) == appVersion
+        return installedVersion != nil
+            && fm.fileExists(atPath: folder.appendingPathComponent(".installed").path)
             && fm.isExecutableFile(atPath: python.path)
-            && fm.fileExists(atPath: folder.appendingPathComponent("bridge.py").path)
+    }
+
+    /// Set up, and at least as new as this app. Never puts an older bridge over a newer one.
+    static var isInstalled: Bool {
+        isPresent && !BridgeVersion.isOlder(installedVersion, than: appVersion)
+    }
+
+    /// Whether the login item runs the bridge from this app's folder, not from someone's own copy.
+    static var isRunningFromAppFolder: Bool {
+        let plist = testSetting("NANITMAC_TEST_PLIST").map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+        guard isPresent, let dict = NSDictionary(contentsOf: plist),
+              let dir = dict["WorkingDirectory"] as? String else { return false }
+        return URL(fileURLWithPath: dir).resolvingSymlinksInPath().path == folder.resolvingSymlinksInPath().path
     }
 
     static func install(progress report: @escaping @Sendable (BridgeInstallProgress) -> Void) async throws {
@@ -49,9 +86,7 @@ enum BridgeInstaller {
             #endif
         }()
 
-        let needSource = (try? String(contentsOf: folder.appendingPathComponent(".source-version"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) != version
-            || !fm.fileExists(atPath: folder.appendingPathComponent("bridge.py").path)
+        let needSource = installedVersion == nil || BridgeVersion.isOlder(installedVersion, than: version)
         let needUV = !fm.isExecutableFile(atPath: uv.path)
 
         var finished: Int64 = 0
@@ -98,6 +133,83 @@ enum BridgeInstaller {
                       failure: "The bridge’s parts couldn’t be installed. Check this Mac’s internet connection and try again.", network: true)
         try version.write(to: folder.appendingPathComponent(".installed"), atomically: true, encoding: .utf8)
         report(.ready)
+    }
+
+    // MARK: Updating the bridge this app installed
+
+    /// Moves a running bridge that has no updater of its own to the newest signed release, turns its
+    /// own updates on and restarts it. The new release's `updater.py` does the swap, so the old version
+    /// comes back if the new one doesn't start. Returns the version installed.
+    static func updateRunningBridge(
+        progress: @escaping @Sendable (Double) -> Void,
+        willInstall: @MainActor () -> Void,
+        willRestart: @MainActor () -> Void
+    ) async throws -> String {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("nanit-bridge-\(UUID().uuidString)", isDirectory: true)
+        let source = work.appendingPathComponent("source", isDirectory: true)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        func fetch(_ name: String, _ report: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }) async throws -> URL {
+            let file = work.appendingPathComponent(name)
+            do {
+                _ = try await download(testSetting("NANITMAC_TEST_RELEASE").flatMap { URL(string: "\($0)/\(name)") } ?? SignedBridgeRelease.assetURL(name), to: file, progress: report)
+            } catch let e as BridgeInstallError where e.isNetwork {
+                throw BridgeInstallError(message: "The update couldn’t be downloaded. Check this Mac’s internet connection. The bridge is still running.", isNetwork: true)
+            }
+            return file
+        }
+        let manifest = try Data(contentsOf: await fetch("bridge.json"))
+        let signature = try Data(contentsOf: await fetch("bridge.json.sig"))
+        guard let release = SignedBridgeRelease.verify(
+            manifest: manifest, signature: signature, publicKey: testSetting("NANITMAC_TEST_KEY") ?? SignedBridgeRelease.publicKey
+        ) else {
+            throw BridgeInstallError(message: "The update’s signature didn’t match, so nothing was installed. The bridge is still running.", isNetwork: false)
+        }
+        let tarball = try await fetch("nanit-bridge.tar.gz") { done, total in
+            progress(total > 0 ? Double(done) / Double(total) : 0)
+        }
+        guard release.matches(tarball: try Data(contentsOf: tarball)) else {
+            throw BridgeInstallError(message: "The download was damaged, so nothing was installed. The bridge is still running.", isNetwork: true)
+        }
+        await willInstall()
+        try await run("/usr/bin/tar", ["-xzf", tarball.path, "-C", source.path, "--strip-components=1"],
+                      failure: "The download was damaged, so nothing was installed. The bridge is still running.", network: false)
+
+        let lines = await output(python.path, ["updater.py", "apply", "--folder", folder.path, "--source", source.path], in: source)
+        let last = lines.compactMap(AppSetupMessage.parse(line:)).last
+        guard last?.status == "updated" else {
+            throw BridgeInstallError(message: last?.message ?? "The update couldn’t be installed. The bridge is still on the old version.", isNetwork: false)
+        }
+
+        let env = folder.appendingPathComponent(".env")
+        let text = (try? String(contentsOf: env, encoding: .utf8)) ?? ""
+        try EnvFile.setting("NANIT_AUTO_UPDATE", to: "1", in: text).write(to: env, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: env.path)
+
+        await willRestart()
+        try await run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(label)"],
+                      failure: "The update is installed, but the bridge didn’t restart. Restart this Mac to finish.", network: false)
+        return release.version
+    }
+
+    /// Everything a short command prints, line by line. Empty if it couldn't run.
+    private static func output(_ tool: String, _ args: [String], in directory: URL) async -> [String] {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let p = Process(), pipe = Pipe()
+                p.executableURL = URL(fileURLWithPath: tool)
+                p.arguments = args
+                p.currentDirectoryURL = directory
+                p.standardOutput = pipe
+                p.standardError = FileHandle.nullDevice
+                do { try p.run() } catch { cont.resume(returning: []); return }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                cont.resume(returning: String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init))
+            }
+        }
     }
 
     // MARK: Downloading

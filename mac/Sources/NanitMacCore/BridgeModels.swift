@@ -8,6 +8,9 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
     public let babies: [BabyMonitorStatus]
     /// The family's Miara units when the bridge can read them ("F" or "C").
     public let units: BridgeUnits?
+    /// Missing from bridges older than the updater (1.5).
+    public let version: String?
+    public let update: BridgeUpdateInfo?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -16,6 +19,8 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
         case hostName = "host_name"
         case babies
         case units
+        case version
+        case update
     }
 
     public init(
@@ -24,7 +29,9 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
         lastSync: Date? = nil,
         hostName: String? = nil,
         babies: [BabyMonitorStatus],
-        units: BridgeUnits? = nil
+        units: BridgeUnits? = nil,
+        version: String? = nil,
+        update: BridgeUpdateInfo? = nil
     ) {
         self.ok = ok
         self.serverTime = serverTime
@@ -32,6 +39,8 @@ public struct BridgeStatusResponse: Codable, Equatable, Sendable {
         self.hostName = hostName
         self.babies = babies
         self.units = units
+        self.version = version
+        self.update = update
     }
 }
 

@@ -540,9 +540,10 @@ def _join(parts: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 class Controller:
-    """The choice, what's waiting and when to look again. `idle()` says whether it's a good time to restart."""
+    """The choice, what's waiting and when to look again. `idle(asked)` says whether it's a good time to
+    restart; `asked` is True when a person asked for this update just now."""
 
-    def __init__(self, folder: Path, *, write_env, idle=lambda: True, check_fn=None, apply_fn=None,
+    def __init__(self, folder: Path, *, write_env, idle=lambda asked=False: True, check_fn=None, apply_fn=None,
                  clock=time.monotonic, rand=random.random, log=print, environ=None):
         self.folder = Path(folder)
         self.write_env = write_env
@@ -609,7 +610,7 @@ class Controller:
                 return
         if not self.available:
             return
-        if not self.idle():
+        if not self.idle(self.requested):
             self.state = "waiting"
             return
         self.state, self.message = "installing", None

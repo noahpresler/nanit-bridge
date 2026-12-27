@@ -74,6 +74,10 @@ public struct BridgeEndpointConfig: Equatable, Sendable {
         baseHTTPURL.appendingPathComponent("local/webrtc/\(sessionID)")
     }
 
+    public var updateURL: URL {
+        baseHTTPURL.appendingPathComponent("local/update")
+    }
+
     public func snapshotURL(babyUID: String) -> URL {
         baseHTTPURL.appendingPathComponent("local/snapshot/\(babyUID)")
     }
@@ -215,6 +219,19 @@ public final class BridgeClient: @unchecked Sendable {
     public func triggerRefresh() async {
         let req = activeEndpoint.authorizedRequest(url: activeEndpoint.refreshURL, method: "POST")
         _ = try? await httpSession.data(for: req)
+    }
+
+    /// `POST /local/update`: save whether the bridge keeps itself updated, or ask for an update now.
+    public func setUpdate(_ body: [String: Bool]) async throws -> BridgeUpdateInfo {
+        var req = activeEndpoint.authorizedRequest(url: activeEndpoint.updateURL, method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "X-Nanit-Notch")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await httpSession.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw BridgeClientError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        return try JSONDecoder().decode(BridgeUpdateInfo.self, from: data)
     }
 
     public func startListening(

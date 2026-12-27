@@ -6,8 +6,8 @@ enum BridgeUpdatePhase: Equatable {
     /// The one question: update now and keep it updated.
     case offer
     case updating(BridgeUpdateProgress)
-    /// Said yes while the baby was asleep; the bridge updates itself once they're awake.
-    case waiting
+    /// Said yes during a nap, or while someone is watching the camera.
+    case waiting(asleep: String?)
     case done
     /// The bridge went back to the version it had.
     case failed(String)
@@ -17,6 +17,7 @@ enum BridgeUpdatePhase: Equatable {
 
 enum BridgeUpdateProgress: Equatable {
     case downloading(Double)
+    case preparing
     case restarting
 }
 
@@ -50,20 +51,22 @@ extension SetupIslandView {
                         .font(MiaraFonts.sans(12))
                         .foregroundStyle(MiaraPalette.charcoalInkMuted)
                         .padding(.top, 8)
-                case .restarting:
+                case .preparing, .restarting:
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small).tint(MiaraPalette.paleOlive)
-                        Text("Restarting")
+                        Text(progress == .restarting ? "Restarting" : "Installing")
                             .font(MiaraFonts.sans(12.5))
                             .foregroundStyle(MiaraPalette.charcoalInkMuted)
                     }
                     .padding(.top, 14)
                 }
             }
-        case .waiting:
+        case .waiting(let sleeper):
             updateStep(
-                title: "It will update when \(baby) is awake",
-                detail: "The bridge on \(place) keeps watching until then. Later updates install on their own too.",
+                title: sleeper.map { "It will update when \($0) is awake" } ?? "It will update when nobody is watching",
+                detail: sleeper == nil
+                    ? "The camera is open somewhere. The bridge on \(place) restarts once it’s closed. Later updates install on their own too."
+                    : "The bridge on \(place) keeps watching until then. Later updates install on their own too.",
                 primary: ("Continue", { model.continueAfterUpdate(bridge) })
             )
         case .done:

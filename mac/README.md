@@ -12,7 +12,7 @@ A native macOS notch / Dynamic Island viewer for your Nanit camera, powered by [
 - **Moveable pinned mode:** Click **Pin** to detach into a floating PiP window you can drag anywhere on screen; click **Unpin** to snap back to the notch.
 - **Setup in the notch:** first launch opens a larger island in the notch to find the bridge, confirm the two defaults, and show how it works.
 - **Zero-config discovery:** Auto-discovers `nanit-bridge` on this Mac (`127.0.0.1:18492`) or home Wi-Fi (`_nanit-bridge._tcp`), or pairs remotely over Tailscale in one click using `python bridge.py pair` (`nanitmac://connect?…`).
-- **Automatic updates:** Built with [Sparkle 2](https://sparkle-project.org/) for automatic updates from GitHub Releases.
+- **Automatic updates:** Built with [Sparkle 2](https://sparkle-project.org/) for automatic updates from GitHub Releases. When the bridge is older than the app, it asks once to update it; after that the bridge keeps itself up to date.
 
 ## Install
 
