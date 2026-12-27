@@ -183,6 +183,7 @@ final class SetupIslandModel: ObservableObject {
     func useAnotherComputerInstead() { step = .otherComputer }
 
     func continueFromRunning() {
+        if flow.reconnectOnly { closeSetup(); return }
         guard let bridge = flow.runningBridge else { return }
         choose(bridge)
     }

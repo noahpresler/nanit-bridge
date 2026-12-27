@@ -114,17 +114,20 @@ enum PreviewRenderer {
 
         // Menu bar popover states.
         let updater = UpdaterController()
-        func popover(_ name: String, _ build: (inout MonitorStateMachine) -> Void, prefs: MonitorPreferences = .defaults) {
+        func popover(_ name: String, connectMiara: Bool = false, _ build: (inout MonitorStateMachine) -> Void, prefs: MonitorPreferences = .defaults) {
             let model = MonitorAppModel(endpoint: BridgeEndpointConfig(baseURLString: "http://127.0.0.1:1"))
             model.updatePreferences(prefs)
             var sm = MonitorStateMachine()
             sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [baby]), now: Date())
             build(&sm)
             model.debugSetState(sm)
-            let view = MenuBarPopoverView(model: model, updater: updater, onOpenSetup: {}, closePopover: {})
+            let miaraState = MiaraConnectState()
+            miaraState.canConnect = connectMiara
+            let view = MenuBarPopoverView(model: model, updater: updater, onOpenSetup: {}, miaraConnect: miaraState, onConnectMiara: {}, closePopover: {})
             write(view, to: out.appendingPathComponent("popover-\(name).png"))
         }
         popover("asleep", { _ in })
+        popover("connect-miara", connectMiara: true, { _ in })
         popover("snoozed", { sm in
             let cal = Calendar.current
             let end = cal.date(bySettingHour: 15, minute: 40, second: 0, of: Date()) ?? Date()

@@ -31,6 +31,8 @@ final class BridgeSetupFlow: ObservableObject {
     /// Wired by the island model.
     /// Off in the preview renderer, which draws steps without touching the network or disk.
     var autoStartsInstall = true
+    /// Opened from the menu bar to link Miara on an installed bridge: no preferences afterwards.
+    var reconnectOnly = false
     var go: (SetupStep) -> Void = { _ in }
     var isOnThisMacStep: () -> Bool = { false }
     var probe: (BridgeEndpointConfig) async -> DiscoveredBridge? = { _ in nil }

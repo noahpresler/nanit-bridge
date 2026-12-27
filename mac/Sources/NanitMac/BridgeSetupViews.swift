@@ -126,13 +126,16 @@ extension SetupIslandView {
                     .onSubmit { flow.signIn() }
             }
             .padding(.top, 10)
-            (Text("Sent only to Nanit; Miara never sees it. The bridge on this Mac keeps Nanit’s sign-in token, not your password. ")
-             + Text("[Source on GitHub](\(Self.repoURL.absoluteString))").foregroundColor(MiaraPalette.paleOlive))
+            Text("Sent only to Nanit; Miara never sees it. The bridge on this Mac keeps Nanit’s sign-in token, not your password.")
                 .font(MiaraFonts.sans(12))
                 .foregroundStyle(MiaraPalette.charcoalInkMuted)
-                .tint(MiaraPalette.paleOlive)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 10)
+            Button("Source on GitHub ↗") { NSWorkspace.shared.open(Self.repoURL) }
+                .buttonStyle(.plain)
+                .font(MiaraFonts.sans(12, weight: .medium))
+                .foregroundStyle(MiaraPalette.paleOlive)
+                .padding(.top, 4)
             errorLine(error)
             HStack {
                 SetupTextButton("Back") { model.backToChoices() }
@@ -209,7 +212,7 @@ extension SetupIslandView {
             }
             errorLine(error)
             HStack {
-                SetupTextButton("Not now") { flow.skipMiara() }
+                SetupTextButton("Not now") { flow.reconnectOnly ? model.closeSetup() : flow.skipMiara() }
                 Spacer()
                 Button {
                     flow.connectMiara()
