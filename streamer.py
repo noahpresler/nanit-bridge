@@ -865,6 +865,8 @@ class MonitorStreamer:
                     loop.create_task(self._push_breathing_reading(baby_uid, st.bpm, at))
 
     async def _push_breathing_reading(self, baby_uid: str, bpm: int, at: datetime) -> None:
+        if self.client is None:  # monitor-only: nothing to send to
+            return
         child_id = self.children.get(baby_uid) or self.children.get("*")
         if not child_id:
             return
@@ -1093,6 +1095,8 @@ class MonitorStreamer:
         total: int,
         status: str = "online",
     ) -> bool:
+        if self.client is None:
+            return False
         use_video = self.video_capable
         capabilities = ["video", "audio", "snapshot"] if use_video else ["snapshot"]
         if self.breathing_enabled and self._breathing_fields_supported:
@@ -1183,7 +1187,7 @@ class MonitorStreamer:
         now: datetime | None = None,
     ) -> bool:
         """Fetch a still snapshot from Nanit and upload via `POST /monitors:snapshot`."""
-        if self.disabled:
+        if self.disabled or self.client is None:
             return False
         now = now or datetime.now(timezone.utc)
         last = self._last_snapshot_at.get(baby.uid) or _parse_iso(self.state.get("snapshot_at", {}).get(baby.uid))
@@ -1298,6 +1302,8 @@ class MonitorStreamer:
         now = now or datetime.now(timezone.utc)
         celsius, humidity = await self.nanit.room(baby)
         self.record_room_reading(baby.uid, celsius, humidity)
+        if self.client is None:
+            return False
         readings: list[dict[str, Any]] = []
         minute = _iso_minute(now)
         if celsius is not None:
@@ -1352,6 +1358,8 @@ class MonitorStreamer:
         answer_sdp: str | None = None,
         error_code: str | None = None,
     ) -> bool:
+        if self.client is None:
+            return False
         body: dict[str, Any] = {"session_id": session_id, "state": state}
         if answer_sdp is not None:
             body["answer_sdp"] = answer_sdp
@@ -1981,7 +1989,7 @@ class MonitorStreamer:
 
     async def reconcile_sessions(self) -> None:
         """Fetch active sessions from Miara, drop ended ones, and answer new requested ones."""
-        if self.disabled:
+        if self.disabled or self.client is None:
             return
         try:
             res = await asyncio.to_thread(self.client.request, "GET", "/monitors:sessions")

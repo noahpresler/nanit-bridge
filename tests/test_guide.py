@@ -214,3 +214,16 @@ class AlwaysOnTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonitorOnlyChoiceTests(GuideTests):
+    def test_declining_miara_skips_it_and_keeps_the_bridge_running(self):
+        io = Script("n")
+        with mock.patch.object(guide, "sign_in_to_nanit", return_value=[nanit.Baby("u1", "J", "c")]), \
+                mock.patch.object(guide, "connect_miara") as connect, \
+                mock.patch.object(guide, "keep_running") as keep:
+            code = guide.run(io, env_file=self.env, state_path=Path(self.tmp.name) / "s.json")
+        self.assertEqual(code, 0)
+        connect.assert_not_called()
+        keep.assert_called_once()
+        self.assertFalse(self.env.exists())
