@@ -1,0 +1,82 @@
+name: Update from nanit-bridge
+
+# For Vercel copies of nanit-bridge. Once a day it checks the newest signed
+# release, and if it is newer, commits it to the default branch so Vercel
+# redeploys. Turn it off with a repository variable NANIT_AUTO_UPDATE set to 0.
+# It does nothing in noahpresler/nanit-bridge itself or in a fork of it.
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+    inputs:
+      adopt:
+        description: "Replace changed files with the release's version"
+        type: boolean
+        default: false
+
+concurrency:
+  group: update-from-upstream
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    if: github.repository != 'noahpresler/nanit-bridge' && vars.NANIT_AUTO_UPDATE != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write   # push the update commit
+      issues: write     # open the one "files you changed" issue
+    steps:
+      - name: Skip forks
+        id: kind
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fork=$(gh api "repos/$GITHUB_REPOSITORY" --jq .fork)
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
+          if [ "$fork" = "true" ]; then echo "A fork of nanit-bridge, not a Vercel copy. Nothing to do."; fi
+
+      - uses: actions/checkout@v4
+        if: steps.kind.outputs.fork != 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.kind.outputs.fork != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Update
+        if: steps.kind.outputs.fork != 'true'
+        id: update
+        env:
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          BRANCH: ${{ github.event.repository.default_branch || github.ref_name }}
+          ADOPT: ${{ inputs.adopt }}
+        run: |
+          pip install --quiet cryptography
+          args=(--repo . --push --branch "$BRANCH"
+                --author-name "$OWNER"
+                --author-email "${OWNER_ID}+${OWNER}@users.noreply.github.com"
+                --issue-body-file "$RUNNER_TEMP/issue.md")
+          if [ "$ADOPT" = "true" ]; then args+=(--adopt); fi
+          rc=0
+          python vercel_update.py run "${args[@]}" > "$RUNNER_TEMP/result.json" || rc=$?
+          cat "$RUNNER_TEMP/result.json"
+          if [ "$rc" != 0 ]; then exit "$rc"; fi
+          echo "status=$(tail -n 1 "$RUNNER_TEMP/result.json" | python -c 'import json,sys; print(json.load(sys.stdin)["status"])')" >> "$GITHUB_OUTPUT"
+
+      - name: Say which files need you
+        if: steps.update.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="nanit-bridge update waiting: files you changed"
+          open=$(gh issue list --state open --limit 100 --json title --jq "[.[] | select(.title == \"$title\")] | length")
+          if [ "$open" = "0" ]; then
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            echo "That issue is already open."
+          fi
