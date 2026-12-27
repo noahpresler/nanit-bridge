@@ -10,15 +10,99 @@ import asyncio
 import hmac
 import json
 import os
+import secrets
+import shutil
+import socket
+import subprocess
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlencode
 
 from aiohttp import WSMsgType, web
 
 DEFAULT_LOCAL_HOST = "127.0.0.1"
 DEFAULT_LOCAL_PORT = 18492
+BONJOUR_SERVICE_TYPE = "_nanit-bridge._tcp"
+
+
+def local_host_display_name() -> str:
+    """Friendly computer name for Bonjour and onboarding ('Mac mini', etc.)."""
+    if shutil.which("scutil"):
+        try:
+            out = subprocess.check_output(["scutil", "--get", "ComputerName"], text=True, timeout=2).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+    return socket.gethostname().removesuffix(".local") or "Mac"
+
+
+def build_pairing_link(
+    *,
+    primary_url: str,
+    token: str | None = None,
+    fallbacks: list[str] | None = None,
+    name: str | None = None,
+) -> str:
+    """Build a one-click nanitmac://connect pairing URL for a remote Mac."""
+    params: list[tuple[str, str]] = [("url", primary_url.rstrip("/"))]
+    cleaned_fb = [u.rstrip("/") for u in (fallbacks or []) if u and u.rstrip("/") != primary_url.rstrip("/")]
+    if cleaned_fb:
+        params.append(("fallbacks", ",".join(cleaned_fb)))
+    if token:
+        params.append(("token", token))
+    if name:
+        params.append(("name", name))
+    return "nanitmac://connect?" + urlencode(params, quote_via=quote)
+
+
+def detect_tailscale_endpoints(port: int) -> tuple[str | None, str | None]:
+    """Return `(serve_https_url, tailscale_http_url)` if Tailscale is active on this machine."""
+    ts_bin = shutil.which("tailscale") or (
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").exists()
+        else None
+    )
+    if not ts_bin:
+        return None, None
+    serve_url: str | None = None
+    ts_ip_url: str | None = None
+    try:
+        raw = subprocess.check_output([ts_bin, "status", "--json"], text=True, timeout=3)
+        data = json.loads(raw)
+        ips = (data.get("Self") or {}).get("TailscaleIPs") or []
+        ipv4 = next((ip for ip in ips if "." in ip), None)
+        if ipv4:
+            ts_ip_url = f"http://{ipv4}:{port}"
+        dns_name = ((data.get("Self") or {}).get("DNSName") or "").rstrip(".")
+        if dns_name:
+            serve_raw = subprocess.check_output([ts_bin, "serve", "status"], text=True, timeout=3)
+            for line in serve_raw.splitlines():
+                line = line.strip()
+                if line.startswith(f"https://{dns_name}"):
+                    serve_url = line.split()[0].rstrip("/")
+                    break
+    except Exception:
+        pass
+    return serve_url, ts_ip_url
+
+
+def detect_lan_url(port: int) -> str | None:
+    """Return `http://<lan_ip>:<port>` for the primary local interface, if available."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(("192.0.2.1", 80))
+            ip = sock.getsockname()[0]
+        finally:
+            sock.close()
+        if ip and not ip.startswith("127.") and not ip.startswith("100."):
+            return f"http://{ip}:{port}"
+    except Exception:
+        pass
+    return None
 
 
 def configured_local_host() -> str:
@@ -80,6 +164,8 @@ class LocalMonitorServer:
         self._miara_open_sleeps: dict[str, str] = {}
         self._miara_poll_task: asyncio.Task | None = None
         self._listener_attached = False
+        self._bonjour_proc: subprocess.Popen | None = None
+        self._host_display_name: str = local_host_display_name()
 
     @property
     def bound_port(self) -> int:
@@ -114,11 +200,13 @@ class LocalMonitorServer:
         return web.json_response({"error": "unauthorized"}, status=401, headers=self._cors_headers())
 
     def _status_payload(self) -> dict[str, Any]:
-        return self.monitor.local_status_snapshot(
+        snap = self.monitor.local_status_snapshot(
             state=self.state,
             miara_open_sleeps=self._miara_open_sleeps,
             now=datetime.now(timezone.utc),
         )
+        snap["host_name"] = self._host_display_name
+        return snap
 
     def _on_monitor_event(self, payload: dict[str, Any]) -> None:
         if not self._websockets:
@@ -304,9 +392,51 @@ class LocalMonitorServer:
             self._listener_attached = True
         if self._miara_read_supported:
             self._miara_poll_task = asyncio.create_task(self._miara_poll_loop())
+        self._start_bonjour()
         self.out(f"Local monitor API listening on http://{self.host}:{self.bound_port}")
 
+    def _start_bonjour(self) -> None:
+        """Advertise _nanit-bridge._tcp on home Wi-Fi when bound beyond loopback."""
+        if self.host in ("127.0.0.1", "localhost", "::1"):
+            return
+        if os.environ.get("NANIT_BONJOUR", "1") == "0":
+            return
+        dns_sd = shutil.which("dns-sd")
+        if not dns_sd or self.bound_port <= 0:
+            return
+        try:
+            self._bonjour_proc = subprocess.Popen(
+                [
+                    dns_sd,
+                    "-R",
+                    self._host_display_name,
+                    BONJOUR_SERVICE_TYPE,
+                    "local",
+                    str(self.bound_port),
+                    "path=/local/status",
+                    f"auth={'1' if self.token else '0'}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            self._bonjour_proc = None
+
+    def _stop_bonjour(self) -> None:
+        proc = self._bonjour_proc
+        self._bonjour_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
     async def stop(self) -> None:
+        self._stop_bonjour()
         if self._listener_attached and hasattr(self.monitor, "remove_local_listener"):
             self.monitor.remove_local_listener(self._on_monitor_event)
             self._listener_attached = False

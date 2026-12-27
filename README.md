@@ -140,6 +140,14 @@ On a Mac it starts again whenever you log in. For a Mac that's always on, like a
 
 After a restart, `.venv/bin/python bridge.py status` says whether it's running and when it last checked Nanit.
 
+### Mac notch nap monitor (`NanitMac`)
+
+If you work on a Mac during naps, [mac/](mac/) is a native macOS Dynamic Island / notch viewer that auto-opens whenever a nap is active, grows on motion or crying (muted by default, with 1-click **Listen** or **Stay muted**), and detaches into a moveable pinned PiP window.
+
+- **Install:** Download `NanitMac.dmg` from [Releases](https://github.com/noahpresler/nanit-bridge/releases/latest) and open it — it automatically finds `nanit-bridge` on this Mac or your home Wi-Fi.
+- **Pair a second / remote Mac (e.g. over Tailscale):** run `.venv/bin/python bridge.py pair` on the computer running `nanit-bridge` and open the printed `nanitmac://connect?…` link on your MacBook.
+- See [mac/README.md](mac/README.md) for building from source and Sparkle automatic updates.
+
 ## How it decides what a sleep is
 
 - A sleep starts at Nanit's **fell asleep** (or **put down asleep**) and ends at its **woke up** (or **taken out asleep**).
