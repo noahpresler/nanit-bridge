@@ -185,7 +185,7 @@ enum PreviewRenderer {
         let awakeBaby = BabyMonitorStatus(
             babyUID: "demo", name: "Maya", asleep: false, napActive: false, roomTempC: 21.4, humidity: 46
         )
-        func island(_ name: String, baby: BabyMonitorStatus, hovering: Bool, phase: StreamPhase) {
+        func island(_ name: String, baby: BabyMonitorStatus, hovering: Bool, phase: StreamPhase, settings: Bool = false, update: BridgeUpdateInfo? = nil) {
             let model = MonitorAppModel(endpoint: BridgeEndpointConfig(baseURLString: "http://127.0.0.1:1"))
             var sm = MonitorStateMachine()
             sm.applyBridgeStatus(BridgeStatusResponse(ok: true, babies: [baby]), now: Date())
@@ -193,6 +193,8 @@ enum PreviewRenderer {
             sm.setHovering(hovering)
             model.debugSetState(sm)
             model.player.debugSetPhase(phase)
+            model.debugSetBridgeUpdate(update)
+            model.showingSettings = settings
             let metrics = DisplayNotchMetrics(
                 screenFrame: NSRect(x: 0, y: 0, width: 1512, height: 982),
                 visibleFrame: NSRect(x: 0, y: 0, width: 1512, height: 945),
@@ -210,6 +212,8 @@ enum PreviewRenderer {
         island("open-nap-live", baby: baby, hovering: true, phase: .live)
         island("open-no-nap-live", baby: awakeBaby, hovering: true, phase: .live)
         island("open-busy", baby: awakeBaby, hovering: true, phase: .error(WebRTCPlayerController.busyMessage))
+        island("settings", baby: baby, hovering: true, phase: .live, settings: true, update: BridgeUpdateInfo(auto: true, choice: "on"))
+        island("settings-no-bridge-updates", baby: baby, hovering: true, phase: .live, settings: true)
         return true
     }
 

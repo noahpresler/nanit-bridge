@@ -272,6 +272,17 @@ struct MenuBarPopoverView: View {
                         set: { model.setOnlyOnHomeWiFi($0) }
                     )
                 )
+                PopoverToggleRow(
+                    title: "Cut background hum",
+                    isOn: Binding(
+                        get: { model.preferences.cleanUpNoise },
+                        set: { on in
+                            var p = model.preferences
+                            p.cleanUpNoise = on
+                            model.updatePreferences(p)
+                        }
+                    )
+                )
                 if let update = model.bridgeUpdate, update.state != "unsupported" {
                     PopoverToggleRow(
                         title: "Keep bridge updated",

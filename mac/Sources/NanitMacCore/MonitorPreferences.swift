@@ -15,15 +15,34 @@ public struct MonitorPreferences: Equatable, Codable, Sendable {
     public var onlyOnHomeWiFi: Bool
     /// Saved IPv4 subnets (e.g. "192.168.1.0/24") that count as home.
     public var homeSubnets: [String]
+    /// Cuts the steady low hum (fans, sound machines) when listening; the baby's voice range is left alone.
+    public var cleanUpNoise: Bool
 
     public init(
         cryBehavior: CryBehavior = .autoUnmute,
         onlyOnHomeWiFi: Bool = true,
-        homeSubnets: [String] = []
+        homeSubnets: [String] = [],
+        cleanUpNoise: Bool = true
     ) {
         self.cryBehavior = cryBehavior
         self.onlyOnHomeWiFi = onlyOnHomeWiFi
         self.homeSubnets = homeSubnets
+        self.cleanUpNoise = cleanUpNoise
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case cryBehavior, onlyOnHomeWiFi, homeSubnets, cleanUpNoise
+    }
+
+    /// Settings saved by older versions lack newer keys; those take their defaults instead of
+    /// failing the whole decode (which would reset every choice).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MonitorPreferences.defaults
+        cryBehavior = (try? c.decodeIfPresent(CryBehavior.self, forKey: .cryBehavior)) ?? d.cryBehavior
+        onlyOnHomeWiFi = (try? c.decodeIfPresent(Bool.self, forKey: .onlyOnHomeWiFi)) ?? d.onlyOnHomeWiFi
+        homeSubnets = (try? c.decodeIfPresent([String].self, forKey: .homeSubnets)) ?? d.homeSubnets
+        cleanUpNoise = (try? c.decodeIfPresent(Bool.self, forKey: .cleanUpNoise)) ?? d.cleanUpNoise
     }
 
     public static let defaults = MonitorPreferences()

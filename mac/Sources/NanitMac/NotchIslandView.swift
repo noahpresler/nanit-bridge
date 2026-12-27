@@ -154,9 +154,17 @@ struct NotchIslandView: View {
         case .alert(let kind):
             alertView(kind: kind)
         case .expanded:
-            expandedView(pinned: false)
+            if model.showingSettings {
+                NotchSettingsView(model: model, topPad: isNotchFused ? metrics.notchHeight + 6 : 12)
+            } else {
+                expandedView(pinned: false)
+            }
         case .pinned:
-            expandedView(pinned: true)
+            if model.showingSettings {
+                NotchSettingsView(model: model, topPad: 10)
+            } else {
+                expandedView(pinned: true)
+            }
         case .bridgeOffline(let retryIn):
             bridgeOfflineView(retryIn: retryIn)
         case .cameraSleepMode:
@@ -385,6 +393,18 @@ struct NotchIslandView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                Button {
+                    model.showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(minWidth: 14, minHeight: 15)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(MiaraMutedButtonStyle())
+                .accessibilityLabel("Settings")
+                .help("Settings")
 
                 Button(pinned ? "Unpin" : "Pin") {
                     model.togglePinned()
@@ -656,12 +676,15 @@ struct MiaraPrimaryButtonStyle: ButtonStyle {
 }
 
 struct MiaraMutedButtonStyle: ButtonStyle {
+    /// Shorter, for a button beside a title.
+    var compact = false
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(MiaraFonts.sans(12, weight: .medium))
             .foregroundStyle(MiaraPalette.charcoalInk)
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, compact ? 4 : 6)
             .background(MiaraPalette.charcoalMuted, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
