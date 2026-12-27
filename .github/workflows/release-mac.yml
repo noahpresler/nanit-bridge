@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: true
-        default: "1.6.1"
+        default: "1.6.2"
 
 permissions:
   contents: write
@@ -212,6 +212,9 @@ jobs:
           fi
           NOTES="Nanit Notch for macOS (${VERSION}) — universal binary (Apple Silicon & Intel).
 
+          - Settings from the notch: the gear on the open card shows the same choices as the menu bar
+          - Cut background hum: takes the steady low hum of fans and sound machines out of what you hear, and leaves the baby's voice alone. On by default
+          - The bridge logs why the direct camera feed over home Wi-Fi didn't work
           - The picture no longer goes black and stays black: when the camera feed drops, the notch reconnects by itself, and says so when too many people are watching on Nanit
           - Pinch the video to zoom, drag to look around, double-click to zoom in or back out
           - Beside the notch: just the sound bars, plus the nap time while a nap is on. The open card shows only the nap time during a nap
