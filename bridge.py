@@ -16,13 +16,24 @@ Your Nanit login stays on this machine. This file never sends it to Miara.
 """
 from __future__ import annotations
 
+import os
+import sys
+
+# First, before anything that an update could have broken is imported: count this start of a freshly
+# updated version, or undo the update if it has failed to start twice. Standard library only. See bootguard.py.
+if __name__ == "__main__":
+    try:
+        import bootguard
+
+        bootguard.run(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
+
 import argparse
 import asyncio
 import hashlib
 import json
-import os
 import re
-import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1336,6 +1347,57 @@ async def handle_wake(
     return True
 
 
+# watch returns this when an update was installed and the new version should take over.
+RESTART = -75
+# A new version that has been running this long is trusted, even if Nanit or the internet is down.
+HEALTHY_AFTER = 180
+UPDATE_QUIET = timedelta(minutes=10)
+
+
+def mark_healthy() -> None:
+    try:
+        import bootguard
+
+        bootguard.healthy(str(HERE))
+    except Exception:
+        pass
+
+
+def make_updates(monitor, state: dict, main_task):
+    """The update controller and the task that drives it, or (None, None) where updating isn't possible
+    (a copy that isn't the install folder's own, e.g. tests with no updater)."""
+    try:
+        import updater
+    except Exception as exc:  # a broken updater must never stop the watch loop
+        print(f"{stamp()} Updates are off: {exc}", file=sys.stderr)
+        return None, None
+
+    def idle() -> bool:
+        now = datetime.now(timezone.utc)
+        if is_asleep(state) or is_settling(state, now) or recently_active(state, now, UPDATE_QUIET):
+            return False
+        return not (getattr(monitor, "_session_to_baby", None) or getattr(monitor, "_local_session_ids", None))
+
+    controller = updater.Controller(HERE, write_env=write_env_value, idle=idle,
+                                    log=lambda s: print(f"{stamp()} {s}", file=sys.stderr))
+
+    async def drive() -> None:
+        loop = asyncio.get_running_loop()
+        while not controller.restart:
+            try:
+                await loop.run_in_executor(None, controller.step)
+            except Exception as exc:
+                print(f"{stamp()} Update check failed: {exc}", file=sys.stderr)
+            if controller.restart:
+                break
+            await asyncio.sleep(10)
+        main_task.cancel()
+
+    task = asyncio.create_task(drive())
+    task.add_done_callback(_consume_task_exception)
+    return controller, task
+
+
 async def watch(n, client: Client | None, state: dict, state_path: Path, children: dict,
                 monitor: streamer.MonitorStreamer | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # a line at a time, so launchd's log keeps up
@@ -1375,6 +1437,8 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
                 await sync_once(n, client, state, children, now, quiet=True, monitor=monitor)
                 save_state(state_path, state)
                 backoff = 0
+                health["sync"] = True
+                _check_health()
                 next_sync_at = time.monotonic() + next_interval(state, now)
                 if not startup_reconciled:
                     startup_reconciled = True
@@ -1404,6 +1468,7 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
         sync_task.add_done_callback(_consume_task_exception)
 
     reconcile_task = asyncio.create_task(monitor.reconcile_loop())
+    updates, update_task = make_updates(monitor, state, asyncio.current_task())
     local_server: local_api.LocalMonitorServer | None = None
     local_port = local_api.configured_local_port()
     if local_port > 0:
@@ -1416,6 +1481,7 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
             port=local_port,
             token=local_api.configured_local_token(),
             app_zip_path=local_api.configured_app_zip_path(),
+            updates=updates,
             out=lambda s: print(f"{stamp()} {s}", file=sys.stderr),
         )
         try:
@@ -1423,6 +1489,14 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
         except Exception as exc:
             print(f"{stamp()} Local monitor API disabled ({exc}).", file=sys.stderr)
             local_server = None
+    api_ok = local_port <= 0 or local_server is not None
+    health = {"api": api_ok, "sync": False}
+
+    def _check_health() -> None:
+        if health["api"] and health["sync"]:
+            mark_healthy()
+
+    asyncio.get_running_loop().call_later(HEALTHY_AFTER, mark_healthy)
     try:
         while True:
             if time.monotonic() >= next_sync_at:
@@ -1445,8 +1519,14 @@ async def watch(n, client: Client | None, state: dict, state_path: Path, childre
                 _trigger_sync()
                 if why == "app_opened" and monitor.video_capable and not monitor.disabled:
                     _spawn_bg(monitor.reconcile_sessions())
+    except asyncio.CancelledError:
+        if updates is not None and updates.restart:
+            return RESTART  # an update was installed: stop cleanly (below), then main() starts the new version
+        raise
     finally:
         tasks_to_cancel: list[asyncio.Task] = [reconcile_task]
+        if update_task is not None:
+            tasks_to_cancel.append(update_task)
         if sync_task is not None and not sync_task.done():
             tasks_to_cancel.append(sync_task)
         tasks_to_cancel.extend(t for t in list(bg_tasks) if not t.done())
@@ -1482,6 +1562,13 @@ def write_env_value(key: str, value: str, path: Path = ENV_FILE) -> None:
     lines.append(f"{key}={value}")
     path.write_text("\n".join(lines) + "\n")
     path.chmod(0o600)
+
+
+def default_auto_update(path: Path = ENV_FILE) -> None:
+    """A new setup turns automatic updates on, unless someone already chose."""
+    if not os.environ.get("NANIT_AUTO_UPDATE", "").strip():
+        write_env_value("NANIT_AUTO_UPDATE", "1", path)
+        os.environ["NANIT_AUTO_UPDATE"] = "1"
 
 
 def shape(value, depth: int = 0):
@@ -1669,10 +1756,10 @@ def pair_mac(env_path: Path = ENV_FILE) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, nanit_rest=None) -> int:
+def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, nanit_rest=None, reexec=os.execv) -> int:
     ap = argparse.ArgumentParser(description="Send a Nanit camera's sleeps and room readings to Miara.")
     ap.add_argument("command", nargs="?", default="sync",
-                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop", "pair", "app-setup"])
+                    choices=["sync", "watch", "import", "setup", "probe", "status", "stop", "pair", "app-setup", "update"])
     ap.add_argument("step", nargs="?", help="for app-setup: nanit-sign-in, nanit-code, miara-link, start or status")
     ap.add_argument("--sandbox", action="store_true", help="made-up Nanit data into Miara's public sandbox family")
     ap.add_argument("--dry-run", action="store_true", help="read Nanit and print what would be sent; send nothing")
@@ -1684,6 +1771,9 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
                     help="for import: read all available history (up to Miara's 3-year limit)")
     ap.add_argument("--on-overlap", choices=["skip", "suggest"], default="skip",
                     help="for import: skip sleeps overlapping ones already in Miara (default) or queue suggestions")
+    ap.add_argument("--check", action="store_true", help="for update: only say whether a newer version is out")
+    ap.add_argument("--keep-updated", action="store_true",
+                    help="for update: turn on automatic updates, install what changed, and restart the background bridge")
     ap.add_argument("--sleeps-only", action="store_true",
                     help="for import: import only sleeps, leaving out manual Nanit diapers/feeds")
     args = ap.parse_args(argv)
@@ -1705,6 +1795,16 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
 
     if args.command == "pair":
         return pair_mac()
+
+    if args.command == "update":
+        import updater
+        if args.keep_updated:
+            def write(key: str, value: str) -> None:
+                write_env_value(key, value)
+                os.environ[key] = value
+            print(updater.keep_updated(HERE, write))
+            return 0
+        return updater.run_cli("check" if args.check else "apply", HERE)
 
     if args.command in ("setup", "status", "stop"):
         import guide
@@ -1758,19 +1858,46 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None, n
             return 0
 
     try:
-        return asyncio.run(run())
+        code = asyncio.run(run())
+        if code == RESTART:
+            return restart_into_new_version(reexec)
+        return code
     except KeyboardInterrupt:
         print("\nStopped.")
+        _forgive(args)
         return 0
     except DailyLimit as exc:
+        _forgive(args)
         if args.command == "import":
             print(f"Stopped: {exc}\nProgress so far was saved. Run the same import command again tomorrow to finish.", file=sys.stderr)
         else:
             print(f"Stopped: {exc}\nNothing is lost: the next run sends what this one couldn't.", file=sys.stderr)
         return 3
     except (BridgeError, nanit.NanitError) as exc:
+        _forgive(args)
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+def _forgive(args) -> None:
+    """A watch that ended with an error it understood (no internet, Nanit down) isn't a bad update."""
+    if args.command == "watch":
+        try:
+            import bootguard
+
+            bootguard.forgive(str(HERE))
+        except Exception:
+            pass
+
+
+def restart_into_new_version(reexec=os.execv) -> int:
+    """Start the same command again, in place, so launchd, systemd or a terminal never see it stop."""
+    print(f"{stamp()} Starting the new version.", file=sys.stderr, flush=True)
+    try:
+        reexec(sys.executable, [sys.executable, str(HERE / "bridge.py"), *sys.argv[1:]])
+    except OSError as exc:
+        print(f"{stamp()} Couldn't restart ({exc}). Run it again to use the new version.", file=sys.stderr)
+    return 0
 
 
 if __name__ == "__main__":

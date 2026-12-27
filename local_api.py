@@ -200,6 +200,18 @@ def configured_app_zip_path() -> Path | None:
     return Path(raw).expanduser()
 
 
+# The "update" block when nothing here can update the bridge (no controller).
+NO_UPDATES = {"auto": False, "choice": "unset", "latest": None, "state": "unsupported", "message": None}
+
+
+def bridge_version() -> str | None:
+    try:
+        from version import VERSION
+        return VERSION
+    except Exception:
+        return None
+
+
 class LocalMonitorServer:
     """Serves loopback status, events WebSocket, snapshots, and local WebRTC signaling."""
 
@@ -214,6 +226,7 @@ class LocalMonitorServer:
         port: int = DEFAULT_LOCAL_PORT,
         token: str | None = None,
         app_zip_path: Path | None = None,
+        updates: Any = None,
         out: Callable[[str], None] | None = None,
     ):
         self.monitor = monitor
@@ -224,6 +237,7 @@ class LocalMonitorServer:
         self.port = port
         self.token = token
         self.app_zip_path = app_zip_path
+        self.updates = updates  # updater.Controller, or None where this host doesn't update itself
         self.out = out or (lambda msg: None)
 
         self._runner: web.AppRunner | None = None
@@ -248,7 +262,7 @@ class LocalMonitorServer:
         return {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",  # not X-Nanit-Notch: see _handle_update
             "Cache-Control": "no-store",
         }
 
@@ -294,6 +308,8 @@ class LocalMonitorServer:
             now=datetime.now(timezone.utc),
         )
         snap["host_name"] = self._host_display_name
+        snap["version"] = bridge_version()
+        snap["update"] = self.updates.status() if self.updates is not None else dict(NO_UPDATES)
         return snap
 
     def _on_monitor_event(self, payload: dict[str, Any]) -> None:
@@ -441,6 +457,29 @@ class LocalMonitorServer:
             self.trigger_sync()
         return web.json_response({"ok": True}, headers=self._cors_headers())
 
+    async def _handle_update(self, request: web.Request) -> web.Response:
+        """POST {"auto": bool?, "now": bool?}: save the choice, or queue an update (which still waits for
+        the baby to be awake). Needs the X-Nanit-Notch header, which CORS doesn't allow from a web page."""
+        if not await self._authorized(request):
+            return self._unauthorized()
+        if request.headers.get("X-Nanit-Notch") != "1":
+            return web.json_response({"error": "forbidden"}, status=403, headers=self._cors_headers())
+        bad = web.json_response({"error": "bad_request"}, status=400, headers=self._cors_headers())
+        try:
+            body = await request.json()
+        except Exception:
+            return bad
+        if not isinstance(body, dict):
+            return bad
+        auto, now = body.get("auto"), body.get("now")
+        if any(v is not None and not isinstance(v, bool) for v in (auto, now)):
+            return bad
+        if self.updates is None:
+            return web.json_response({"error": "unsupported"}, status=409, headers=self._cors_headers())
+        status = self.updates.configure(auto=auto, now=now)
+        asyncio.create_task(self.broadcast_status())
+        return web.json_response(status, headers=self._cors_headers())
+
     async def _handle_download(self, request: web.Request) -> web.StreamResponse:
         if not await self._authorized(request):
             return self._unauthorized()
@@ -464,6 +503,7 @@ class LocalMonitorServer:
         app.router.add_post("/local/webrtc/offer", self._handle_webrtc_offer)
         app.router.add_delete("/local/webrtc/{session_id}", self._handle_webrtc_close)
         app.router.add_post("/local/refresh", self._handle_refresh)
+        app.router.add_post("/local/update", self._handle_update)
         app.router.add_get("/local/download", self._handle_download)
         return app
 

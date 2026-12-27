@@ -115,6 +115,28 @@ Each check reads the last two days and sends only what changed. (On Vercel the s
 .venv/bin/python bridge.py stop              # stop it, and don't start at login
 ```
 
+### Updates
+
+The bridge can update itself to the newest release. It only does that when nobody is asleep, no live view is open and nothing has happened for 10 minutes. Then it restarts, about a second. It looks about once a day, and a bit after it starts.
+
+Setup (`./install.sh`, or the Mac app) turns this on. A bridge set up before updates existed leaves it off until you say yes: Nanit Notch asks once, or run this in the bridge's folder:
+
+```sh
+git pull && .venv/bin/python bridge.py update --keep-updated   # a git clone
+.venv/bin/python bridge.py update --keep-updated               # any other install
+```
+
+`--keep-updated` turns updates on, installs anything the new version needs, then restarts the bridge if it runs in the background (launchd on a Mac, the `nanit-bridge.service` user unit on Linux). It prints one line saying what it did. If nothing is running in the background, it says so and how to start it.
+
+To turn it off, set `NANIT_AUTO_UPDATE=0` in `.env`. To update by hand: `bridge.py update --check` says if a newer one is out, and `bridge.py update` installs it. Both print JSON, one line per step.
+
+How it stays safe:
+
+- Every release is signed. The bridge checks the signature and the download's hash against the public key built into it, and never installs anything unsigned, damaged or older than what it has.
+- A git clone updates only if it is on `main` with no changes and the new commit is ahead of yours. Otherwise it leaves everything alone and the app says why. Any other install is replaced file by file. `.env`, `state*.json`, `bridge.log`, `.venv`, `tools/` and files of yours stay as they are.
+- The new version has to load in your Python before anything is replaced. If it then fails to start twice, the bridge puts the old one back, reinstalls what the old one needed, and skips that version from then on. No internet or a Nanit outage doesn't count as a failed start.
+- Only the bridge's own release on GitHub is ever downloaded. Nothing, not even the app, can point it somewhere else.
+
 ### Importing older sleep history
 
 Setup offers to pull older history when you connect, and you can also run it any time without re-running setup:

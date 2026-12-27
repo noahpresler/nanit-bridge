@@ -138,6 +138,7 @@ def start(data: dict, out, env_file: Path | None = None) -> int:
     if os.environ.get("NANIT_BONJOUR", "1") == "0":
         bridge.write_env_value("NANIT_BONJOUR", "1", env_file)
         os.environ["NANIT_BONJOUR"] = "1"
+    bridge.default_auto_update(env_file)
     child_id = _text(data, "child_id")  # optional: which child, when the family has several
     if child_id:
         bridge.write_env_value("MIARA_CHILD_ID", child_id, env_file)

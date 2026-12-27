@@ -491,7 +491,8 @@ def show_tips(io: IO, tips: list[str]) -> None:
         io.out(f"    • {t}")
 
 
-def keep_running(io: IO) -> None:
+def keep_running(io: IO, env_file: Path | None = None) -> None:
+    bridge.default_auto_update(env_file or bridge.ENV_FILE)
     if platform.system() != "Darwin":
         io.out("\n  To keep it running on Linux, see schedule/nanit-bridge.service.\n"
                f"  Or run it by hand: {sys.executable} {HERE / 'bridge.py'} watch")
@@ -523,14 +524,14 @@ def run(io: IO | None = None, env_file: Path | None = None, state_path: Path | N
         if not os.environ.get("MIARA_TOKEN") and not io.yes(
                 "\n  Also log sleeps and room readings to Miara? It's optional, and you can add it later by running this again."):
             io.out("  OK. Monitor only: the live view and local app work, nothing goes to Miara.")
-            keep_running(io)
+            keep_running(io, env_file)
             io.out("\nAll set. To check on it: .venv/bin/python bridge.py status")
             return 0
         token, kids = connect_miara(io, env_file)
         children = choose_children(io, babies, kids, env_file)
         if check_and_send(io, token, children, state_path, env_file=env_file):
             offer_history_import(io, token, children, state_path)
-        keep_running(io)
+        keep_running(io, env_file)
     except (KeyboardInterrupt, EOFError):
         io.out("\n\nStopped. Run ./install.sh to pick up where you left off.")
         return 130
