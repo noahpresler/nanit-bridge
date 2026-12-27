@@ -134,7 +134,7 @@ public final class MonitorAppModel: ObservableObject {
         case .motion(_, let at):
             state.recordMotion(at: max(at, t))
         case .sound(_, let at):
-            state.recordSoundAlert(at: max(at, t))
+            state.recordSoundHint(at: max(at, t))
         case .pong:
             break
         }
