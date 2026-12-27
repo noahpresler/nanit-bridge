@@ -94,6 +94,16 @@ public final class WebRTCPlayerController: NSObject, ObservableObject, WKScriptM
         }
     }
 
+    /// Shown when Nanit refuses another viewer (its limit on people watching at once).
+    public static let busyMessage = "Too many people are watching on Nanit right now"
+
+    /// Zoom the picture: `panX`/`panY` are offsets as a fraction of the view's width and height.
+    public func setZoom(_ scale: CGFloat, panX: CGFloat, panY: CGFloat, animated: Bool) {
+        guard isPageReady else { return }
+        let js = "window.NanitPlayer && window.NanitPlayer.setZoom(\(Double(scale)), \(Double(panX)), \(Double(panY)), \(animated));"
+        webView.evaluateJavaScript(js)
+    }
+
     public func setAudio(muted: Bool, volume: Double) {
         currentMuted = muted
         currentVolume = max(0, min(1, volume))
@@ -140,7 +150,9 @@ public final class WebRTCPlayerController: NSObject, ObservableObject, WKScriptM
             case "live": streamPhase = .live
             case "reconnecting": streamPhase = .reconnecting
             case "idle": streamPhase = .idle
-            case "error": streamPhase = .error(body["message"] as? String ?? "Stream error")
+            case "error":
+                let busy = (body["code"] as? String) == "stream_limit"
+                streamPhase = .error(busy ? Self.busyMessage : (body["message"] as? String ?? "Stream error"))
             default: break
             }
         case "audio":
@@ -207,3 +219,12 @@ public final class VideoContainerView: NSView {
         nil
     }
 }
+
+#if DEBUG
+extension WebRTCPlayerController {
+    /// Preview renderer only.
+    func debugSetPhase(_ phase: StreamPhase) {
+        streamPhase = phase
+    }
+}
+#endif

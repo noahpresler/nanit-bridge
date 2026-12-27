@@ -9,13 +9,10 @@ struct NotchIslandView: View {
     private var baby: BabyMonitorStatus? { model.state.baby }
     private var isNotchFused: Bool { metrics.hasHardwareNotch && mode != .pinned }
 
-    private var sleepDurationText: String {
+    private var sleepDurationText: String? {
         MonitorFormatters.napDuration(since: baby?.sleepStartedAt, now: model.now)
     }
 
-    private var asleepSinceText: String {
-        MonitorFormatters.asleepSince(baby?.sleepStartedAt)
-    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -196,11 +193,13 @@ struct NotchIslandView: View {
             }
 
             HStack(spacing: 6) {
-                Text(sleepDurationText)
-                    .font(MiaraFonts.serif(13))
-                    .monospacedDigit()
-                    .foregroundStyle(MiaraPalette.charcoalInk)
-                    .lineLimit(1)
+                if let sleepDurationText {
+                    Text(sleepDurationText)
+                        .font(MiaraFonts.serif(13))
+                        .monospacedDigit()
+                        .foregroundStyle(MiaraPalette.charcoalInk)
+                        .lineLimit(1)
+                }
 
                 AudioWaveformView(
                     bands: Array(model.state.audio.bands.prefix(3)),
@@ -235,7 +234,7 @@ struct NotchIslandView: View {
                             .strokeBorder(accent.opacity(0.5), lineWidth: 0.75)
                     )
 
-                livePill(dotColor: accent, text: kind == .crying ? "Live" : "Motion")
+                livePill(dotColor: accent)
                     .padding(7)
             }
 
@@ -320,31 +319,25 @@ struct NotchIslandView: View {
                     .padding(.bottom, -2)
             }
 
-            // Header: Newsreader name (truncates cleanly) + non-wrapping elapsed nap figure
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                VStack(alignment: .leading, spacing: 1) {
+            // Header: during a nap the nap time is the only words; otherwise the name.
+            Group {
+                if let sleepDurationText {
+                    Text(sleepDurationText)
+                        .monospacedDigit()
+                        .foregroundStyle(MiaraPalette.paleOlive)
+                } else {
                     Text(baby?.name ?? "Nursery")
-                        .font(MiaraFonts.serif(18))
                         .foregroundStyle(MiaraPalette.charcoalInk)
-                        .lineLimit(1)
                         .truncationMode(.tail)
-                    Text(asleepSinceText)
-                        .font(MiaraFonts.sans(11.5))
-                        .foregroundStyle(MiaraPalette.charcoalInkMuted)
-                        .lineLimit(1)
                 }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-                Text(sleepDurationText)
-                    .font(MiaraFonts.serif(18))
-                    .monospacedDigit()
-                    .foregroundStyle(MiaraPalette.paleOlive)
-                    .fixedSize()
             }
+            .font(MiaraFonts.serif(18))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // 16:9 Live Video Frame
             ZStack(alignment: .topLeading) {
-                videoBox(cornerRadius: 12)
+                videoBox(cornerRadius: 12, zoomable: true)
                     .frame(height: 158)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -354,8 +347,7 @@ struct NotchIslandView: View {
                 livePill(
                     dotColor: model.state.activeAlert == .crying
                         ? MiaraPalette.clayDark
-                        : (model.state.activeAlert == .motion ? MiaraPalette.daylightDark : MiaraPalette.healthDark),
-                    text: model.streamPhase == .live ? "Live" : "Connecting…"
+                        : (model.state.activeAlert == .motion ? MiaraPalette.daylightDark : MiaraPalette.healthDark)
                 )
                 .padding(8)
             }
@@ -506,15 +498,21 @@ struct NotchIslandView: View {
 
     // MARK: - Shared Subviews
 
-    private func videoBox(cornerRadius: CGFloat) -> some View {
+    private func videoBox(cornerRadius: CGFloat, zoomable: Bool = false) -> some View {
         ZStack {
-            LiveVideoSurface(webView: model.player.webView)
+            if zoomable {
+                ZoomableVideo(player: model.player) { LiveVideoSurface(webView: model.player.webView) }
+            } else {
+                LiveVideoSurface(webView: model.player.webView)
+            }
 
             if model.streamPhase != .live {
                 ZStack {
                     MiaraPalette.charcoalSurface
                     if cornerRadius >= 8 {
-                        Text("Connecting to nursery camera…")
+                        Text(model.streamPhase == .error(WebRTCPlayerController.busyMessage)
+                             ? WebRTCPlayerController.busyMessage
+                             : "Connecting to nursery camera…")
                             .font(MiaraFonts.sans(11.5))
                             .foregroundStyle(MiaraPalette.charcoalInkMuted)
                     }
@@ -524,18 +522,103 @@ struct NotchIslandView: View {
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
-    private func livePill(dotColor: Color, text: String) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 5.5, height: 5.5)
-            Text(text)
-                .font(MiaraFonts.sans(10, weight: .medium))
-                .foregroundStyle(MiaraPalette.charcoalInk)
+    /// The status dot on the video: no words; the picture or the message in the middle says the rest.
+    private func livePill(dotColor: Color) -> some View {
+        Circle()
+            .fill(dotColor)
+            .frame(width: 5.5, height: 5.5)
+            .padding(5)
+            .background(MiaraPalette.standGround.opacity(0.78), in: Circle())
+    }
+}
+
+/// Pinch to zoom the picture, drag to look around while zoomed, double-click to zoom in or back out.
+/// At 1x it takes no drags, so a pinned card still moves by its background.
+struct ZoomableVideo<Content: View>: View {
+    let player: WebRTCPlayerController
+    @ViewBuilder let content: Content
+
+    @State private var zoom: CGFloat = 1
+    @State private var pinchStartZoom: CGFloat?
+    @State private var pan: CGSize = .zero
+    @State private var dragStartPan: CGSize?
+
+    private let maxZoom: CGFloat = 4
+    private let doubleClickZoom: CGFloat = 2
+
+    var body: some View {
+        GeometryReader { geo in
+            content
+                .overlay {
+                    // The video view passes clicks through, so the gestures live on this layer.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(
+                            MagnifyGesture()
+                                .onChanged { value in
+                                    let start = pinchStartZoom ?? zoom
+                                    pinchStartZoom = start
+                                    zoom = min(maxZoom, max(1, start * value.magnification))
+                                    pan = clamped(pan, size: geo.size)
+                                    apply(geo.size)
+                                }
+                                .onEnded { _ in
+                                    pinchStartZoom = nil
+                                    if zoom < 1.05 { reset(geo.size) }
+                                }
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 2)
+                                .onChanged { value in
+                                    let start = dragStartPan ?? pan
+                                    dragStartPan = start
+                                    pan = clamped(
+                                        CGSize(width: start.width + value.translation.width,
+                                               height: start.height + value.translation.height),
+                                        size: geo.size
+                                    )
+                                    apply(geo.size)
+                                }
+                                .onEnded { _ in dragStartPan = nil },
+                            including: zoom > 1 ? .all : .subviews
+                        )
+                        .onTapGesture(count: 2) { location in
+                            if zoom > 1 {
+                                reset(geo.size, animated: true)
+                            } else {
+                                zoom = doubleClickZoom
+                                // Zoom toward the clicked point.
+                                pan = clamped(
+                                    CGSize(width: (geo.size.width / 2 - location.x) * (doubleClickZoom - 1),
+                                           height: (geo.size.height / 2 - location.y) * (doubleClickZoom - 1)),
+                                    size: geo.size
+                                )
+                                apply(geo.size, animated: true)
+                            }
+                        }
+                }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(MiaraPalette.standGround.opacity(0.78), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        // The one player is shared with the small notch views; they always show the whole picture.
+        .onDisappear { player.setZoom(1, panX: 0, panY: 0, animated: false) }
+    }
+
+    private func apply(_ size: CGSize, animated: Bool = false) {
+        guard size.width > 0, size.height > 0 else { return }
+        player.setZoom(zoom, panX: pan.width / size.width, panY: pan.height / size.height, animated: animated)
+    }
+
+    private func reset(_ size: CGSize, animated: Bool = false) {
+        zoom = 1
+        pan = .zero
+        apply(size, animated: animated)
+    }
+
+    /// Keep the zoomed picture covering the frame: no empty edge ever shows.
+    private func clamped(_ offset: CGSize, size: CGSize) -> CGSize {
+        let maxX = (zoom - 1) * size.width / 2
+        let maxY = (zoom - 1) * size.height / 2
+        return CGSize(width: min(maxX, max(-maxX, offset.width)),
+                      height: min(maxY, max(-maxY, offset.height)))
     }
 }
 

@@ -17,7 +17,10 @@
     object-fit: cover;
     display: block;
     background: #121614;
+    transform-origin: 50% 50%;
   }
+  #video.easing { transition: transform 0.2s ease-out; }
+  @media (prefers-reduced-motion: reduce) { #video.easing { transition: none; } }
 </style>
 </head>
 <body>
@@ -41,6 +44,16 @@
   let prevLuma = null;
   let reconnectTimer = null;
   let stopped = true;
+
+  // A connection can stay open while no picture arrives (the camera feed behind the bridge died).
+  // Say "live" only once frames come in, and reconnect when they stop.
+  const FIRST_FRAME_TIMEOUT_MS = 15000;
+  const FRAME_STALL_MS = 6000;
+  const BUSY_RETRY_MS = 15000;
+  let connectStartedAt = 0;
+  let lastFrameAt = 0;
+  let sawFrame = false;
+  let watchdogTimer = null;
 
   const motionCanvas = document.createElement('canvas');
   motionCanvas.width = 32;
@@ -175,10 +188,62 @@
     return h;
   }
 
+  function onFrame() {
+    lastFrameAt = Date.now();
+    if (!sawFrame) {
+      sawFrame = true;
+      post('state', { state: 'live' });
+      startMotionAnalysis();
+    }
+  }
+
+  // Counts frames the connection receives, not frames drawn: drawing pauses while the notch is
+  // hidden or covered, receiving doesn't.
+  async function framesReceived(peer) {
+    let n = -1;
+    try {
+      (await peer.getStats()).forEach((r) => {
+        if (r.type === 'inbound-rtp' && r.kind === 'video') n = Math.max(n, r.framesReceived || r.framesDecoded || 0);
+      });
+    } catch (_) {}
+    return n;
+  }
+
+  function watchFrames() {
+    if (watchdogTimer) clearInterval(watchdogTimer);
+    const peer = pc;
+    let lastCount = -1;
+    watchdogTimer = setInterval(async () => {
+      if (stopped || !pc || pc !== peer) return;
+      const count = await framesReceived(peer);
+      if (pc !== peer) return;
+      if (count > lastCount && count > 0) onFrame();
+      if (count >= 0) lastCount = Math.max(lastCount, count);
+      const now = Date.now();
+      const stalled = sawFrame
+        ? now - lastFrameAt > FRAME_STALL_MS
+        : now - connectStartedAt > FIRST_FRAME_TIMEOUT_MS;
+      if (stalled) {
+        post('state', { state: 'reconnecting' });
+        reconnectNow();
+      }
+    }, 1000);
+  }
+
+  function reconnectNow() {
+    if (stopped || !currentBabyUID) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    connect(bridgeBase, currentBabyUID, authToken);
+  }
+
   async function teardown(notifyBridge = true) {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
     }
     stopAudioAnalysis();
     stopMotionAnalysis();
@@ -204,6 +269,9 @@
     currentBabyUID = babyUID;
     await teardown(true);
     post('state', { state: 'connecting' });
+    connectStartedAt = Date.now();
+    lastFrameAt = 0;
+    sawFrame = false;
 
     try {
       const peer = new RTCPeerConnection({ iceServers: [] });
@@ -234,8 +302,7 @@
         if (pc !== peer) return;
         const st = peer.connectionState;
         if (st === 'connected') {
-          post('state', { state: 'live' });
-          startMotionAnalysis();
+          // "live" waits for the first frame (onFrame).
         } else if (st === 'failed' || st === 'disconnected' || st === 'closed') {
           post('state', { state: 'reconnecting' });
           scheduleReconnect();
@@ -268,7 +335,14 @@
         }),
       });
       if (!resp.ok) {
-        throw new Error(`offer HTTP ${resp.status}`);
+        let detail = '';
+        try { detail = (await resp.json()).error || ''; } catch (_) {}
+        if (detail.includes('stream_limit')) {
+          post('state', { state: 'error', code: 'stream_limit', message: detail });
+          scheduleReconnect(BUSY_RETRY_MS);
+          return;
+        }
+        throw new Error(`offer HTTP ${resp.status} ${detail}`.trim());
       }
       const data = await resp.json();
       if (stopped || pc !== peer) {
@@ -283,6 +357,7 @@
       sessionId = data.session_id;
       await peer.setRemoteDescription({ type: 'answer', sdp: data.answer_sdp });
       video.play().catch(() => {});
+      watchFrames();
       applyAudioState();
     } catch (err) {
       post('state', { state: 'error', message: String(err) });
@@ -290,19 +365,18 @@
     }
   }
 
-  function scheduleReconnect() {
+  function scheduleReconnect(delayMs = 2500) {
     if (stopped || reconnectTimer) return;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       if (!stopped && currentBabyUID) {
         connect(bridgeBase, currentBabyUID, authToken);
       }
-    }, 2500);
+    }, delayMs);
   }
 
   video.addEventListener('playing', () => {
-    post('state', { state: 'live' });
-    startMotionAnalysis();
+    if (video.videoWidth > 0) onFrame();
   });
 
   window.NanitPlayer = {
@@ -313,6 +387,14 @@
       stopped = true;
       teardown(true);
       post('state', { state: 'idle' });
+    },
+    setZoom(scale, panX, panY, animated) {
+      video.classList.toggle('easing', Boolean(animated));
+      const s = Math.max(1, Math.min(4, Number(scale) || 1));
+      // pan is a fraction of the view; translate happens before scale, so divide by it.
+      const x = (Number(panX) || 0) * 100 / s;
+      const y = (Number(panY) || 0) * 100 / s;
+      video.style.transform = s === 1 ? '' : `scale(${s}) translate(${x}%, ${y}%)`;
     },
     setAudio(isMuted, vol) {
       muted = Boolean(isMuted);

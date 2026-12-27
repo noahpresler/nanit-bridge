@@ -1575,9 +1575,17 @@ class MonitorStreamer:
         proxy = _subscribe_unbuffered(upstream.relay, video_track)
         upstream.drain_proxy = proxy
         failed = False
+        # With viewers attached, a feed that stops sending frames is as dead as one that ended:
+        # their peer connections stay open on a black picture, so give up after the stale window.
+        stall_after = self.upstream_stale_after if self.upstream_stale_after > 0 else None
         try:
             while True:
-                frame = await proxy.recv()
+                try:
+                    frame = await asyncio.wait_for(proxy.recv(), timeout=stall_after)
+                except asyncio.TimeoutError:
+                    if upstream.sessions:
+                        raise
+                    continue
                 upstream.last_video_frame = frame
                 upstream.last_frame_at = time.monotonic()
         except asyncio.CancelledError:
@@ -1595,11 +1603,27 @@ class MonitorStreamer:
             if upstream.drain_proxy is proxy:
                 upstream.drain_proxy = None
 
-        if failed and not upstream.sessions:
-            async with self._lock_for(baby_uid):
-                current = self._upstreams.get(baby_uid)
-                if current is upstream and not current.sessions:
-                    await self._teardown_upstream(baby_uid, upstream)
+        if not failed:
+            return
+        async with self._lock_for(baby_uid):
+            current = self._upstreams.get(baby_uid)
+            if current is not upstream:
+                return
+            if current.sessions:
+                self.out("Monitor feed from the camera stopped; dropping viewers so they reconnect.")
+                await self._drop_sessions(upstream)
+            await self._teardown_upstream(baby_uid, upstream)
+
+    async def _drop_sessions(self, upstream: _Upstream) -> None:
+        """Close every viewer on a dead upstream. Their clients see the peer close and open a new session."""
+        for sid, pc in list(upstream.sessions.items()):
+            upstream.sessions.pop(sid, None)
+            self._session_to_baby.pop(sid, None)
+            self._local_session_ids.discard(sid)
+            try:
+                await pc.close()
+            except Exception:
+                pass
 
     async def _drain_audio_upstream(self, upstream: _Upstream) -> None:
         """Drain decoded audio frames while an upstream is warm so `PlayerStreamTrack._queue` never grows unbounded."""
