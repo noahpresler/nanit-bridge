@@ -190,7 +190,7 @@ jobs:
             echo "updater.py's public key isn't the one the app is signed with." >&2
             exit 1
           fi
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --quiet --break-system-packages cryptography
           python3 mac/scripts/bridge-release.py verify mac/build/bridge "$PUB"
 
       - name: Publish GitHub Release
