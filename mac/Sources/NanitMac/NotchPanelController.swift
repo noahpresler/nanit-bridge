@@ -61,8 +61,11 @@ public final class NotchPanelController: NSObject, NSWindowDelegate {
         super.init()
         p.delegate = self
 
+        // While the setup island is showing, the monitor island stays hidden.
         model.$state
             .map(\.presentationMode)
+            .combineLatest(model.$setupActive)
+            .map { mode, setupActive in setupActive ? MonitorPresentation.hidden : mode }
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] mode in

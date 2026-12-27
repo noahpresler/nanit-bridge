@@ -42,7 +42,7 @@ public struct MonitorStateMachine: Equatable, Sendable {
         public init(
             alertSettleSeconds: TimeInterval = 12.0,
             cryingSustainedSeconds: TimeInterval = 2.5,
-            autoUnmuteCountdownSeconds: TimeInterval = 3.0,
+            autoUnmuteCountdownSeconds: TimeInterval = 5.0,
             stayMutedSuppressionSeconds: TimeInterval = 300.0,
             cryRMSThreshold: Double = 0.24,
             soundActivityRMSThreshold: Double = 0.11,
@@ -78,6 +78,11 @@ public struct MonitorStateMachine: Equatable, Sendable {
     public private(set) var stayMutedUntil: Date?
     public private(set) var audio: AudioSample = .silent
 
+    public private(set) var cryBehavior: CryBehavior = .autoUnmute
+    /// True when "Only on home Wi-Fi" is on and this Mac is away from home.
+    public private(set) var awayFromHome: Bool = false
+    public private(set) var snoozedUntil: Date?
+
     public init(config: Config = Config()) {
         self.config = config
     }
@@ -95,8 +100,14 @@ public struct MonitorStateMachine: Equatable, Sendable {
         return key == dismissed
     }
 
+    public var isSnoozed: Bool { snoozedUntil != nil }
+
+    /// Naps don't open the monitor while snoozed or away from home; Watch live still works.
+    public var autoOpenSuppressed: Bool { isSnoozed || awayFromHome }
+
     public var shouldShowMonitor: Bool {
         if manualWatch { return true }
+        if autoOpenSuppressed { return false }
         guard let baby else { return false }
         return baby.napActive && !isDismissedForCurrentNap
     }
@@ -260,6 +271,41 @@ public struct MonitorStateMachine: Equatable, Sendable {
         stayMutedUntil = now.addingTimeInterval(config.stayMutedSuppressionSeconds)
     }
 
+    public mutating func setCryBehavior(_ behavior: CryBehavior) {
+        cryBehavior = behavior
+        if behavior == .stayMuted {
+            autoUnmuteDeadline = nil
+        }
+    }
+
+    public mutating func setAwayFromHome(_ away: Bool) {
+        guard away != awayFromHome else { return }
+        awayFromHome = away
+        if away && !manualWatch {
+            resetQuietState()
+        }
+    }
+
+    /// Keeps the monitor closed and silent until `until`, and closes it if it's open.
+    public mutating func snooze(until: Date) {
+        snoozedUntil = until
+        manualWatch = false
+        resetQuietState()
+    }
+
+    public mutating func resumeAlerts() {
+        snoozedUntil = nil
+    }
+
+    private mutating func resetQuietState() {
+        isPinned = false
+        isHovering = false
+        activeAlert = nil
+        autoUnmuteDeadline = nil
+        cryingStartedAt = nil
+        isMuted = true
+    }
+
     public mutating func setVolume(_ value: Double) {
         volume = max(0, min(1, value))
     }
@@ -313,6 +359,10 @@ public struct MonitorStateMachine: Equatable, Sendable {
     }
 
     public mutating func tick(now: Date) {
+        if let until = snoozedUntil, now >= until {
+            snoozedUntil = nil
+        }
+
         if let deadline = autoUnmuteDeadline, isMuted, now >= deadline {
             isMuted = false
             autoUnmuteDeadline = nil
@@ -329,7 +379,7 @@ public struct MonitorStateMachine: Equatable, Sendable {
     }
 
     private mutating func maybeStartAutoUnmuteCountdown(now: Date) {
-        guard isMuted else { return }
+        guard isMuted, cryBehavior == .autoUnmute else { return }
         if let suppressed = stayMutedUntil, now < suppressed {
             return
         }

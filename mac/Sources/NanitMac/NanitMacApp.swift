@@ -6,12 +6,18 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
     private var model: MonitorAppModel?
     private var panelController: NotchPanelController?
     private var statusBarController: StatusBarController?
-    private var onboardingController: OnboardingWindowController?
+    private var setupController: SetupIslandController?
     private var updaterController: UpdaterController?
 
     private static let onboardingCompletedKey = "NanitOnboardingCompleted"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if PreviewRenderer.runIfRequested() {
+            NSApp.terminate(nil)
+            return
+        }
+        #endif
         MiaraFonts.registerBundledFonts()
 
         let updater = UpdaterController()
@@ -61,41 +67,45 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
         self.model = model
         self.panelController = NotchPanelController(model: model)
 
-        let onboarding = OnboardingWindowController { [weak self] chosenEndpoint, _ in
-            guard let self else { return }
+        let setup = SetupIslandController(monitor: model) { [weak self] result in
+            guard let self, let model = self.model else { return }
             UserDefaults.standard.set(true, forKey: Self.onboardingCompletedKey)
-            self.model?.updateEndpoint(chosenEndpoint)
-            self.model?.watchLiveNow()
+            model.updateEndpoint(result.bridge.endpoint)
+            model.updatePreferences(result.preferences)
+            if result.saveCurrentNetworkAsHome {
+                model.useCurrentNetworkAsHome()
+            }
         }
-        self.onboardingController = onboarding
+        self.setupController = setup
 
         self.statusBarController = StatusBarController(
             model: model,
             updater: updater,
             onOpenSetup: { [weak self] in
-                self?.onboardingController?.show(pairingLink: nil)
+                self?.setupController?.show(firstRun: false)
             }
         )
 
         model.start()
 
-        // First run on a fresh install without pre-baked bridge config: open Option 1 onboarding.
+        // First run: setup opens as a larger island in the notch, then shows how it works.
         if !hasConfiguredBridge && !defaults.bool(forKey: Self.onboardingCompletedKey) {
-            onboarding.show(pairingLink: nil)
+            setup.show(firstRun: true)
         }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             if let parsed = PairingLinkParser.parseDeepLink(url) {
-                onboardingController?.show(pairingLink: parsed)
+                let firstRun = !UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
+                setupController?.show(firstRun: firstRun, pairingLink: parsed)
                 break
             }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        onboardingController?.close()
+        setupController?.close(animated: false)
         model?.stop()
     }
 }

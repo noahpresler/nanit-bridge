@@ -1,0 +1,146 @@
+import AppKit
+import NanitMacCore
+import SwiftUI
+
+/// Setup lives in the notch: a larger island that can take keyboard focus for the
+/// address field, then hands back to the monitor island when the parent finishes.
+private final class SetupIslandPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class SetupIslandController {
+    private let monitor: MonitorAppModel
+    private let discovery = BridgeDiscovery()
+    private var panel: SetupIslandPanel?
+    private var model: SetupIslandModel?
+    private var metrics: DisplayNotchMetrics?
+    private var shrinkTask: Task<Void, Never>?
+    private let onComplete: (SetupResult) -> Void
+
+    init(monitor: MonitorAppModel, onComplete: @escaping (SetupResult) -> Void) {
+        self.monitor = monitor
+        self.onComplete = onComplete
+    }
+
+    var isShowing: Bool { panel != nil }
+
+    /// - Parameters:
+    ///   - firstRun: also plays the three-step tour after the preferences step.
+    ///   - pairingLink: a `nanitmac://` link to check instead of scanning.
+    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil) {
+        close(animated: false)
+
+        let screen = DisplayNotchMetrics.activeScreen() ?? NSScreen.screens.first!
+        let metrics = DisplayNotchMetrics.forScreen(screen)
+        self.metrics = metrics
+
+        let model = SetupIslandModel(discovery: discovery, preferences: monitor.preferences, showsTour: firstRun)
+        model.onFinish = { [weak self] result in
+            guard let self else { return }
+            LoginItemController.setEnabled(result.startAtLogin)
+            self.onComplete(result)
+            self.close(animated: true)
+        }
+        model.onClose = { [weak self] in
+            self?.close(animated: true)
+        }
+        self.model = model
+
+        let view = SetupIslandView(
+            model: model,
+            notchHeight: metrics.notchHeight,
+            hasHardwareNotch: metrics.hasHardwareNotch,
+            onSizeChange: { [weak self] size in
+                self?.resize(to: size)
+            }
+        )
+        let hosting = NSHostingView(rootView: view)
+        hosting.sizingOptions = []
+
+        let initial = frame(for: NSSize(width: SetupIslandView.width, height: metrics.notchHeight + 120))
+        let p = SetupIslandPanel(
+            contentRect: initial,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.isMovableByWindowBackground = false
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.contentView = hosting
+        self.panel = p
+
+        monitor.setupActive = true
+        p.alphaValue = 0
+        p.setFrame(initial, display: true)
+        NSApp.activate(ignoringOtherApps: true)
+        p.makeKeyAndOrderFront(nil)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = reduceMotion ? 0.18 : 0.28
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            p.animator().alphaValue = 1
+        }
+
+        if let pairingLink {
+            model.openPairingLink(pairingLink)
+        } else {
+            model.startScan()
+        }
+    }
+
+    func close(animated: Bool) {
+        shrinkTask?.cancel()
+        discovery.stopScan()
+        guard let p = panel else { return }
+        panel = nil
+        model = nil
+        let finish: () -> Void = { [weak self] in
+            p.orderOut(nil)
+            self?.monitor.setupActive = false
+        }
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                p.animator().alphaValue = 0
+            }, completionHandler: {
+                Task { @MainActor in finish() }
+            })
+        } else {
+            finish()
+        }
+    }
+
+    /// The panel follows the island's height. It grows at once so nothing is clipped while
+    /// SwiftUI animates, and shrinks after the animation settles.
+    private func resize(to size: NSSize) {
+        guard let p = panel else { return }
+        let target = frame(for: NSSize(width: SetupIslandView.width, height: ceil(size.height) + 28))
+        shrinkTask?.cancel()
+        if target.height >= p.frame.height {
+            p.setFrame(target, display: true)
+        } else {
+            shrinkTask = Task { [weak p] in
+                try? await Task.sleep(for: .milliseconds(420))
+                guard !Task.isCancelled else { return }
+                p?.setFrame(target, display: true)
+            }
+        }
+    }
+
+    /// Room for the shadow: 14pt each side, 28pt below.
+    private func frame(for content: NSSize) -> NSRect {
+        guard let metrics else { return .zero }
+        let width = content.width + 28
+        let x = round(metrics.screenFrame.midX - width / 2)
+        let top = metrics.hasHardwareNotch ? metrics.screenFrame.maxY : metrics.visibleFrame.maxY - 8
+        return NSRect(x: x, y: top - content.height, width: width, height: content.height)
+    }
+}

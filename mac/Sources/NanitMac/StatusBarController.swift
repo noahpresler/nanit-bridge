@@ -45,15 +45,15 @@ public final class StatusBarController: NSObject {
         if let button = statusItem.button {
             button.action = #selector(togglePopover(_:))
             button.target = self
-            updateStatusIcon(napActive: false)
+            updateStatusIcon(napActive: false, snoozed: false)
         }
 
         model.$state
-            .map { $0.baby?.napActive ?? false }
+            .map { StatusIcon(napActive: $0.baby?.napActive ?? false, snoozed: $0.isSnoozed) }
             .removeDuplicates()
             .receive(on: RunLoop.main)
-            .sink { [weak self] active in
-                self?.updateStatusIcon(napActive: active)
+            .sink { [weak self] icon in
+                self?.updateStatusIcon(napActive: icon.napActive, snoozed: icon.snoozed)
             }
             .store(in: &cancellables)
 
@@ -69,9 +69,14 @@ public final class StatusBarController: NSObject {
         }
     }
 
-    private func updateStatusIcon(napActive: Bool) {
+    private struct StatusIcon: Equatable {
+        let napActive: Bool
+        let snoozed: Bool
+    }
+
+    private func updateStatusIcon(napActive: Bool, snoozed: Bool) {
         guard let button = statusItem.button else { return }
-        let symbolName = napActive ? "moon.fill" : "moon"
+        let symbolName = snoozed ? "moon.zzz" : (napActive ? "moon.fill" : "moon")
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Miara nap monitor")
         img?.isTemplate = true
         button.image = img
@@ -129,13 +134,14 @@ public final class StatusBarController: NSObject {
     }
 }
 
-private struct MenuBarPopoverView: View {
+struct MenuBarPopoverView: View {
     @ObservedObject var model: MonitorAppModel
     @ObservedObject var updater: UpdaterController
     let onOpenSetup: () -> Void
     let closePopover: () -> Void
 
     @State private var editingBridge = false
+    @State private var choosingSnooze = false
     @State private var draftURL = ""
     @State private var draftToken = ""
 
@@ -155,13 +161,11 @@ private struct MenuBarPopoverView: View {
                     .foregroundStyle(MiaraPalette.charcoalInk)
                     .lineLimit(1)
 
-                Text(
-                    isNapActive
-                        ? MonitorFormatters.asleepSince(model.state.baby?.sleepStartedAt)
-                        : "Opens automatically on the next nap"
-                )
-                .font(MiaraFonts.sans(11.5))
-                .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                Text(headerDetail)
+                    .font(MiaraFonts.sans(11.5))
+                    .foregroundStyle(MiaraPalette.charcoalInkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+
             }
 
             Rectangle()
@@ -189,6 +193,69 @@ private struct MenuBarPopoverView: View {
                     closePopover()
                 }
 
+                if model.state.isSnoozed {
+                    popoverButton(title: "Resume now", shortcut: nil, emphasized: true) {
+                        model.resumeAlerts()
+                    }
+                } else {
+                    popoverButton(title: "Pause alerts", shortcut: choosingSnooze ? nil : "›") {
+                        choosingSnooze.toggle()
+                    }
+                    if choosingSnooze {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
+                            ForEach(SnoozePreset.allCases) { preset in
+                                Button(preset.title) {
+                                    model.snooze(preset)
+                                    choosingSnooze = false
+                                }
+                                .buttonStyle(SnoozeChipStyle())
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 4)
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(MiaraPalette.charcoalHairline)
+                .frame(height: 0.5)
+
+            VStack(spacing: 6) {
+                PopoverToggleRow(
+                    title: "Unmute after 5s of crying",
+                    isOn: Binding(
+                        get: { model.preferences.cryBehavior == .autoUnmute },
+                        set: { model.setCryBehavior($0 ? .autoUnmute : .stayMuted) }
+                    )
+                )
+                PopoverToggleRow(
+                    title: "Only on home Wi-Fi",
+                    isOn: Binding(
+                        get: { model.preferences.onlyOnHomeWiFi },
+                        set: { model.setOnlyOnHomeWiFi($0) }
+                    )
+                )
+                if model.preferences.onlyOnHomeWiFi && model.state.awayFromHome && model.canSaveCurrentNetwork {
+                    HStack {
+                        Spacer()
+                        Button("This Wi-Fi is home") {
+                            model.useCurrentNetworkAsHome()
+                        }
+                        .buttonStyle(.plain)
+                        .font(MiaraFonts.sans(11.5, weight: .medium))
+                        .foregroundStyle(MiaraPalette.paleOlive)
+                    }
+                    .padding(.horizontal, 8)
+                }
+            }
+            .padding(.vertical, 2)
+
+            Rectangle()
+                .fill(MiaraPalette.charcoalHairline)
+                .frame(height: 0.5)
+
+            VStack(spacing: 4) {
                 popoverButton(
                     title: model.useFahrenheit ? "Use Celsius (°C)" : "Use Fahrenheit (°F)",
                     shortcut: nil
@@ -282,12 +349,24 @@ private struct MenuBarPopoverView: View {
         .background(MiaraPalette.charcoalGreen)
     }
 
-    private func popoverButton(title: String, shortcut: String?, action: @escaping () -> Void) -> some View {
+    private var headerDetail: String {
+        if let until = model.state.snoozedUntil {
+            return "Alerts paused \(SnoozeFormat.until(until))"
+        }
+        if model.state.awayFromHome {
+            return "Away from home. Naps won’t open the monitor."
+        }
+        return isNapActive
+            ? MonitorFormatters.asleepSince(model.state.baby?.sleepStartedAt)
+            : "Opens automatically on the next nap"
+    }
+
+    private func popoverButton(title: String, shortcut: String?, emphasized: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
                 Text(title)
-                    .font(MiaraFonts.sans(12.5))
-                    .foregroundStyle(MiaraPalette.charcoalInk)
+                    .font(MiaraFonts.sans(12.5, weight: emphasized ? .semibold : .regular))
+                    .foregroundStyle(emphasized ? MiaraPalette.paleOlive : MiaraPalette.charcoalInk)
                 Spacer()
                 if let shortcut {
                     Text(shortcut)
@@ -309,6 +388,54 @@ private struct PopoverRowButtonStyle: ButtonStyle {
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(configuration.isPressed ? MiaraPalette.charcoalMuted : Color.clear)
+            )
+    }
+}
+
+enum SnoozeFormat {
+    /// "until 3:40 PM", or "until midnight" for Rest of day.
+    static func until(_ date: Date, calendar: Calendar = .current) -> String {
+        if calendar.startOfDay(for: date) == date {
+            return "until midnight"
+        }
+        let f = DateFormatter()
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return "until \(f.string(from: date))"
+    }
+}
+
+private struct PopoverToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(MiaraFonts.sans(12.5))
+                .foregroundStyle(MiaraPalette.charcoalInk)
+            Spacer(minLength: 8)
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(MiaraPalette.paleOlive)
+        }
+        .padding(.horizontal, 8)
+    }
+}
+
+private struct SnoozeChipStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(MiaraFonts.sans(11.5, weight: .medium))
+            .foregroundStyle(MiaraPalette.charcoalInk)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(configuration.isPressed ? MiaraPalette.charcoalHairline : MiaraPalette.charcoalMuted)
             )
     }
 }
