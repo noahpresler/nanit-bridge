@@ -34,6 +34,16 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
 
+      - name: Check version.py matches the release
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          DECLARED="$(sed -n 's/^VERSION *= *"\(.*\)"/\1/p' version.py)"
+          if [ "$DECLARED" != "$VERSION" ]; then
+            echo "version.py says '$DECLARED' but this release is '$VERSION'. Bump version.py with build-app.sh." >&2
+            exit 1
+          fi
+
       - name: Import Developer ID certificate (optional)
         id: cert
         env:
@@ -147,13 +157,49 @@ jobs:
           open("mac/build/appcast.xml", "w").write(xml)
           PY
 
+      - name: Build and sign the bridge update (nanit-bridge.tar.gz, bridge.json, bridge.json.sig)
+        env:
+          SPARKLE_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
+          SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # Unlike the app's appcast, this is not optional: a release with no signed bridge is a failed release.
+          if [ -z "$SPARKLE_KEY" ]; then
+            echo "SPARKLE_PRIVATE_ED_KEY is not configured: the bridge update can't be signed." >&2
+            exit 1
+          fi
+          SIGN_UPDATE="$(find mac/.build/artifacts -name sign_update -type f | head -n 1)"
+          if [ -z "$SIGN_UPDATE" ]; then
+            echo "Sparkle sign_update binary not found: the bridge update can't be signed." >&2
+            exit 1
+          fi
+          python3 mac/scripts/bridge-release.py build "$VERSION" mac/build/bridge
+          KEY_FILE="$RUNNER_TEMP/sparkle_key"
+          printf '%s' "$SPARKLE_KEY" > "$KEY_FILE"
+          SIG_OUT="$("$SIGN_UPDATE" --ed-key-file "$KEY_FILE" mac/build/bridge/bridge.json)"
+          rm -f "$KEY_FILE"
+          SIG="$(printf '%s' "$SIG_OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+          if [ -z "$SIG" ]; then
+            echo "sign_update gave no signature." >&2
+            exit 1
+          fi
+          printf '%s' "$SIG" > mac/build/bridge/bridge.json.sig
+          # Check it the way the bridge will, against the public key the app ships with.
+          PUB="${SPARKLE_PUBLIC_ED_KEY:-$(sed -n 's/^SPARKLE_PUBLIC_KEY="${SPARKLE_PUBLIC_ED_KEY:-\(.*\)}"/\1/p' mac/scripts/build-app.sh)}"
+          if ! grep -q "PUBLIC_KEY = \"$PUB\"" updater.py; then
+            echo "updater.py's public key isn't the one the app is signed with." >&2
+            exit 1
+          fi
+          python3 -m pip install --quiet cryptography
+          python3 mac/scripts/bridge-release.py verify mac/build/bridge "$PUB"
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          ASSETS=(mac/build/NanitMac.dmg mac/build/NanitMac.zip)
+          ASSETS=(mac/build/NanitMac.dmg mac/build/NanitMac.zip mac/build/bridge/nanit-bridge.tar.gz mac/build/bridge/bridge.json mac/build/bridge/bridge.json.sig)
           if [ -f mac/build/appcast.xml ]; then
             ASSETS+=(mac/build/appcast.xml)
           fi
