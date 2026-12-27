@@ -1424,6 +1424,11 @@ class MonitorStreamer:
             timeout=PLAYER_OPEN_TIMEOUT,
         )
 
+    def _note_local_rtmp_failure(self, why: str) -> None:
+        """One line per failed attempt (at most one per cooldown), so a bridge stuck on the cloud says why."""
+        minutes = self.local_rtmp_cooldown / 60
+        self.out(f"Direct camera feed over home Wi-Fi didn't work: {why}. Using Nanit's cloud; next try in {minutes:g} min.")
+
     async def _try_open_local_rtmp(self, baby: nanit.Baby) -> tuple[str, Any] | None:
         """Try direct LAN RTMP push from camera to a local listener; return `(push_url, player)` or None."""
         if not self._can_try_local_rtmp():
@@ -1458,16 +1463,22 @@ class MonitorStreamer:
         if player_task.done():
             try:
                 player_task.result()
-            except Exception:
+            except Exception as exc:
+                self._note_local_rtmp_failure(f"the listener on {lan_ip}:{port} didn't start ({exc})")
                 self._local_rtmp_failed_until = time.monotonic() + self.local_rtmp_cooldown
                 return None
 
+        start_error: Exception | None = None
         try:
             url, status = await self.nanit.start_stream(baby, rtmps_url=push_url)
-        except Exception:
-            url, status = None, None
+        except Exception as exc:
+            url, status, start_error = None, None, exc
 
         if not url or (status is not None and status != 200):
+            why = start_error or getattr(self.nanit, "last_stream_error", None)
+            self._note_local_rtmp_failure(
+                f"Nanit didn't start it (status {status}{f', {why}' if why else ''})"
+            )
             player_task.add_done_callback(_cleanup_abandoned)
             if not player_task.done():
                 player_task.cancel()
@@ -1480,7 +1491,11 @@ class MonitorStreamer:
                 _stop_player(player)
                 raise RuntimeError("Local Nanit stream has no media tracks")
             return push_url, player
-        except Exception:
+        except Exception as exc:
+            self._note_local_rtmp_failure(
+                f"the camera never connected to {lan_ip}:{port} within "
+                f"{self.local_player_open_timeout:g}s ({type(exc).__name__})"
+            )
             player_task.add_done_callback(_cleanup_abandoned)
             if not player_task.done():
                 player_task.cancel()

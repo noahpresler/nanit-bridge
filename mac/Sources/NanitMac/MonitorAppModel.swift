@@ -6,7 +6,9 @@ import Network
 
 @MainActor
 public final class MonitorAppModel: ObservableObject {
-    @Published public private(set) var state = MonitorStateMachine()
+    @Published public private(set) var state = MonitorStateMachine() {
+        didSet { closeSettingsIfCardClosed() }
+    }
     @Published public private(set) var now = Date()
     @Published public private(set) var streamPhase: StreamPhase = .idle
     /// °F unless the parent picked °C here or the family's Miara units are metric.
@@ -22,6 +24,14 @@ public final class MonitorAppModel: ObservableObject {
     @Published public private(set) var bridgeUpdate: BridgeUpdateInfo?
     /// True while the first-run setup island is on screen; the monitor island stays out of its way.
     @Published public var setupActive: Bool = false
+    /// The open card is showing its settings instead of the camera. Closing the card closes them.
+    @Published public var showingSettings: Bool = false
+    private func closeSettingsIfCardClosed() {
+        switch state.presentationMode {
+        case .expanded, .pinned: break
+        default: if showingSettings { showingSettings = false }
+        }
+    }
     public let player: WebRTCPlayerController
 
     private var bridgeClient: BridgeClient
@@ -193,6 +203,7 @@ public final class MonitorAppModel: ObservableObject {
     }
 
     private func syncPlayerAudio() {
+        player.setNoiseCleanup(preferences.cleanUpNoise)
         player.setAudio(muted: state.isMuted, volume: state.volume)
     }
 
@@ -218,6 +229,7 @@ public final class MonitorAppModel: ObservableObject {
         newPrefs.save()
         state.setCryBehavior(newPrefs.cryBehavior)
         refreshHomeNetwork()
+        syncPlayerAudio()
     }
 
     public func setKeepBridgeUpdated(_ on: Bool) {

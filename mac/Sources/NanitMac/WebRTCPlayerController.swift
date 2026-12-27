@@ -28,6 +28,7 @@ public final class WebRTCPlayerController: NSObject, ObservableObject, WKScriptM
     private var activeConnection: (baseURL: String, babyUID: String, token: String?)?
     private var currentMuted = true
     private var currentVolume = 0.65
+    private var noiseCleanup = true
     private var loadedOriginURL: String = "http://127.0.0.1:18492/"
 
     public override init() {
@@ -112,7 +113,13 @@ public final class WebRTCPlayerController: NSObject, ObservableObject, WKScriptM
         }
     }
 
+    public func setNoiseCleanup(_ on: Bool) {
+        noiseCleanup = on
+        if isPageReady { applyAudioJS() }
+    }
+
     private func applyAudioJS() {
+        webView.evaluateJavaScript("window.NanitPlayer && window.NanitPlayer.setNoiseCleanup(\(noiseCleanup));")
         let mutedStr = currentMuted ? "true" : "false"
         let volStr = String(format: "%.3f", currentVolume)
         webView.evaluateJavaScript("window.NanitPlayer && window.NanitPlayer.setAudio(\(mutedStr), \(volStr));")

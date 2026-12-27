@@ -39,6 +39,9 @@
   let audioCtx = null;
   let analyser = null;
   let gainNode = null;
+  let sourceNode = null;
+  let cleanupChain = null; // [highpass, highpass, lowpass]
+  let noiseCleanup = true;
   let audioTimer = null;
   let motionTimer = null;
   let prevLuma = null;
@@ -77,6 +80,36 @@
     }
   }
 
+  // Gentle cleanup, no suppression. The nursery's noise is a steady hum around 130-160 Hz (a fan or
+  // sound machine), measured from the camera: a steep cut below 200 Hz takes ~13 dB off it, while a
+  // baby's voice (from about 250 Hz up, with whimpers) passes nearly untouched. Also trims above 7 kHz.
+  function buildCleanupChain(ctx) {
+    const make = (type, freq) => {
+      const f = ctx.createBiquadFilter();
+      f.type = type;
+      f.frequency.value = freq;
+      f.Q.value = 0.707;
+      return f;
+    };
+    const chain = [make('highpass', 200), make('highpass', 200), make('lowpass', 7000)];
+    chain[0].connect(chain[1]);
+    chain[1].connect(chain[2]);
+    return chain;
+  }
+
+  function routeListening() {
+    if (!sourceNode || !gainNode || !cleanupChain) return;
+    try { sourceNode.disconnect(); } catch (_) {}
+    try { cleanupChain[2].disconnect(); } catch (_) {}
+    sourceNode.connect(analyser);
+    if (noiseCleanup) {
+      sourceNode.connect(cleanupChain[0]);
+      cleanupChain[2].connect(gainNode);
+    } else {
+      sourceNode.connect(gainNode);
+    }
+  }
+
   function startAudioAnalysis(stream) {
     stopAudioAnalysis();
     const audioTracks = stream.getAudioTracks();
@@ -92,8 +125,11 @@
       gainNode = audioCtx.createGain();
       gainNode.gain.value = muted ? 0.0 : volume;
 
+      // Detection hears the raw sound; what you listen to can be cleaned up.
       source.connect(analyser);
-      analyser.connect(gainNode);
+      sourceNode = source;
+      cleanupChain = buildCleanupChain(audioCtx);
+      routeListening();
       gainNode.connect(audioCtx.destination);
       video.muted = true;
 
@@ -143,6 +179,8 @@
       audioCtx = null;
       analyser = null;
       gainNode = null;
+      sourceNode = null;
+      cleanupChain = null;
     }
   }
 
@@ -395,6 +433,12 @@
       const x = (Number(panX) || 0) * 100 / s;
       const y = (Number(panY) || 0) * 100 / s;
       video.style.transform = s === 1 ? '' : `scale(${s}) translate(${x}%, ${y}%)`;
+    },
+    setNoiseCleanup(on) {
+      const next = Boolean(on);
+      if (next === noiseCleanup) return;
+      noiseCleanup = next;
+      routeListening();
     },
     setAudio(isMuted, vol) {
       muted = Boolean(isMuted);
