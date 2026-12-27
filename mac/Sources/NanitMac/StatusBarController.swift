@@ -10,6 +10,8 @@ public final class StatusBarController: NSObject {
     private let model: MonitorAppModel
     private let updater: UpdaterController
     private let onOpenSetup: () -> Void
+    private let miaraConnect: MiaraConnectState
+    private let onConnectMiara: () -> Void
     private let statusItem: NSStatusItem
     private let popover: NSPopover
     private var cancellables: Set<AnyCancellable> = []
@@ -19,11 +21,15 @@ public final class StatusBarController: NSObject {
     public init(
         model: MonitorAppModel,
         updater: UpdaterController,
-        onOpenSetup: @escaping () -> Void
+        onOpenSetup: @escaping () -> Void,
+        miaraConnect: MiaraConnectState,
+        onConnectMiara: @escaping () -> Void
     ) {
         self.model = model
         self.updater = updater
         self.onOpenSetup = onOpenSetup
+        self.miaraConnect = miaraConnect
+        self.onConnectMiara = onConnectMiara
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         self.popover = NSPopover()
 
@@ -36,7 +42,9 @@ public final class StatusBarController: NSObject {
             rootView: MenuBarPopoverView(
                 model: model,
                 updater: updater,
-                onOpenSetup: onOpenSetup
+                onOpenSetup: onOpenSetup,
+                miaraConnect: miaraConnect,
+                onConnectMiara: onConnectMiara
             ) { [weak self] in
                 self?.popover.performClose(nil)
             }
@@ -138,6 +146,8 @@ struct MenuBarPopoverView: View {
     @ObservedObject var model: MonitorAppModel
     @ObservedObject var updater: UpdaterController
     let onOpenSetup: () -> Void
+    @ObservedObject var miaraConnect: MiaraConnectState
+    let onConnectMiara: () -> Void
     let closePopover: () -> Void
 
     @State private var editingBridge = false
@@ -261,6 +271,13 @@ struct MenuBarPopoverView: View {
                     shortcut: nil
                 ) {
                     model.useFahrenheit.toggle()
+                }
+
+                if miaraConnect.canConnect {
+                    popoverButton(title: "Connect Miara…", shortcut: nil) {
+                        closePopover()
+                        onConnectMiara()
+                    }
                 }
 
                 popoverButton(

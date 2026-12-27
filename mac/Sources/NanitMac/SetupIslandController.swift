@@ -36,6 +36,8 @@ final class SetupIslandController {
     private var metrics: DisplayNotchMetrics?
     private var shrinkTask: Task<Void, Never>?
     private let onComplete: (SetupResult) -> Void
+    /// Called whenever the island goes away, however setup ended.
+    var onDismiss: () -> Void = {}
 
     init(monitor: MonitorAppModel, onComplete: @escaping (SetupResult) -> Void) {
         self.monitor = monitor
@@ -47,7 +49,7 @@ final class SetupIslandController {
     /// - Parameters:
     ///   - firstRun: also plays the three-step tour after the preferences step.
     ///   - pairingLink: a `nanitmac://` link to check instead of scanning.
-    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil, moveFirst: Bool = false) {
+    func show(firstRun: Bool, pairingLink: ParsedPairingLink? = nil, moveFirst: Bool = false, connectMiara: Bool = false) {
         close(animated: false)
 
         let screen = DisplayNotchMetrics.activeScreen() ?? NSScreen.screens.first!
@@ -106,7 +108,11 @@ final class SetupIslandController {
             p.animator().alphaValue = 1
         }
 
-        if moveFirst {
+        if connectMiara {
+            model.flow.reconnectOnly = true
+            model.flow.babyName = monitor.state.baby?.name ?? "your baby"
+            model.step = .macMiaraOffer(error: nil)
+        } else if moveFirst {
             model.step = .moveToApplications(error: nil)
         } else if let pairingLink {
             model.openPairingLink(pairingLink)
@@ -120,7 +126,9 @@ final class SetupIslandController {
         discovery.stopScan()
         guard let p = panel else { return }
         panel = nil
+        model?.flow.cancel()
         model = nil
+        onDismiss()
         let finish: () -> Void = { [weak self] in
             p.orderOut(nil)
             self?.monitor.setupActive = false

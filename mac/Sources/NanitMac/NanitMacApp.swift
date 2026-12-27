@@ -7,6 +7,7 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
     private var panelController: NotchPanelController?
     private var statusBarController: StatusBarController?
     private var setupController: SetupIslandController?
+    private let miaraConnect = MiaraConnectState()
     private var updaterController: UpdaterController?
 
     private static let onboardingCompletedKey = "NanitOnboardingCompleted"
@@ -82,12 +83,18 @@ final class NanitMacAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         self.setupController = setup
+        setup.onDismiss = { [weak self] in self?.miaraConnect.refresh() }
+        miaraConnect.refresh()
 
         self.statusBarController = StatusBarController(
             model: model,
             updater: updater,
             onOpenSetup: { [weak self] in
                 self?.setupController?.show(firstRun: false)
+            },
+            miaraConnect: miaraConnect,
+            onConnectMiara: { [weak self] in
+                self?.setupController?.show(firstRun: false, connectMiara: true)
             }
         )
 
