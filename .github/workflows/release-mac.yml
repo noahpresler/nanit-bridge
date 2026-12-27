@@ -215,7 +215,7 @@ jobs:
           - The picture no longer goes black and stays black: when the camera feed drops, the notch reconnects by itself, and says so when too many people are watching on Nanit
           - Pinch the video to zoom, drag to look around, double-click to zoom in or back out
           - Beside the notch: just the sound bars, plus the nap time while a nap is on. The open card shows only the nap time during a nap
-          - Fixed "An error occurred while parsing the update feed"
+          - Fixed “An error occurred while parsing the update feed”
           - Auto-opens in your MacBook notch (or floating top-center pill on external displays) when a nap is active in nanit-bridge
           - Setup opens as a larger island in the notch: find the bridge, confirm When baby cries (Unmute after 5s / Stay muted) and Only on home Wi-Fi, then a short tour
           - Updates the bridge too: asks once, then the bridge keeps itself up to date while the baby is awake, and goes back if a new version doesn't start
