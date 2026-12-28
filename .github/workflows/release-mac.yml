@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version (e.g. 1.1.0)"
         required: true
-        default: "1.6.2"
+        default: "1.6.3"
 
 permissions:
   contents: write
@@ -212,6 +212,7 @@ jobs:
           fi
           NOTES="Nanit Notch for macOS (${VERSION}) — universal binary (Apple Silicon & Intel).
 
+          - A nap you end in Miara ends in the notch too, even while Nanit still has it open
           - Settings from the notch: the gear on the open card shows the same choices as the menu bar
           - Cut background hum: takes the steady low hum of fans and sound machines out of what you hear, and leaves the baby's voice alone. On by default
           - The bridge logs why the direct camera feed over home Wi-Fi didn't work
